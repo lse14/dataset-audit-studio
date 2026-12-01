@@ -22,9 +22,15 @@ from dataset_audit_studio.clustering.types import (
 from dataset_audit_studio.components.cluster_hierarchy.algorithm import (
     CHARACTER_CONSISTENCY_ALGORITHM_VERSION,
     ClusteringInterrupted,
-    analyze_character_scope,
+    analyze_character_consistency,
     character_consistency_config_hash,
     character_consistency_config_payload,
+)
+from dataset_audit_studio.components.cluster_hierarchy.ccip import (
+    CCIP_MODEL_ID,
+    CCIP_MODEL_VARIANT,
+    CCIP_PREPROCESS_VERSION,
+    CCIP_SAME_CHARACTER_DIFFERENCE_THRESHOLD,
 )
 from dataset_audit_studio.database.enums import ArtifactState
 from dataset_audit_studio.database.models import (
@@ -359,6 +365,7 @@ class ClusteringRepository:
         hierarchy_config_hash: str,
         prepare: bool,
         character_consistency: Mapping[str, object] | None = None,
+        ccip_differences: np.ndarray | None = None,
         semantic_duplicate_threshold: float = 0.92,
         embedding_identity: Mapping[str, object] | None = None,
         prepared_semantic_groups: Mapping[str, tuple[DuplicateGroup, ...]] | None = None,
@@ -368,7 +375,7 @@ class ClusteringRepository:
             session.execute(
                 delete(Evidence).where(
                     Evidence.task_id == task_id,
-                    Evidence.source == CHARACTER_ROLE_EVIDENCE_SOURCE,
+                    Evidence.code == CHARACTER_ROLE_EVIDENCE_CODE,
                 )
             )
             session.execute(
@@ -447,11 +454,14 @@ class ClusteringRepository:
                 embeddings=scope_embeddings,
                 hierarchy_config_hash=hierarchy_config_hash,
                 provenance=character_consistency,
+                ccip_differences=ccip_differences,
             )
 
     @staticmethod
     def character_consistency_metadata(
         shards: tuple[EmbeddingShard, ...] | list[EmbeddingShard],
+        *,
+        ccip_model_sha256: str | None = None,
     ) -> dict[str, object]:
         if not shards:
             raise RuntimeError("Character consistency requires embedding shards")
@@ -466,6 +476,10 @@ class ClusteringRepository:
             "algorithm_version": CHARACTER_ROLE_EVIDENCE_SOURCE,
             "algorithm_config": character_consistency_config_payload(),
             "algorithm_config_hash": character_consistency_config_hash(),
+            "ccip_model_id": CCIP_MODEL_ID,
+            "ccip_model_variant": CCIP_MODEL_VARIANT,
+            "ccip_model_sha256": ccip_model_sha256,
+            "ccip_preprocessing_version": CCIP_PREPROCESS_VERSION,
         }
 
     @staticmethod
@@ -606,19 +620,26 @@ class ClusteringRepository:
         embeddings: np.ndarray,
         hierarchy_config_hash: str,
         provenance: Mapping[str, object],
+        ccip_differences: np.ndarray | None = None,
     ) -> None:
         ClusteringRepository._delete_character_consistency_evidence(
             session,
             task_id=task_id,
             sample_ids=sample_ids,
         )
-        assessments = analyze_character_scope(sample_ids, embeddings)
+        assessments = analyze_character_consistency(
+            sample_ids,
+            embeddings,
+            ccip_differences,
+        )
         core_size = sum(item.core_member for item in assessments)
         for item in assessments:
             if not item.review_required:
                 continue
-            if item.threshold is None:
+            if item.threshold is None or item.ccip_threshold is None:
                 raise RuntimeError("Character role candidate has no similarity threshold")
+            if item.ccip_difference is None:
+                raise RuntimeError("Character role candidate is missing a CCIP difference")
             session.add(
                 Evidence(
                     task_id=task_id,
@@ -637,6 +658,26 @@ class ClusteringRepository:
                         "average_similarity": item.average_similarity,
                         "centroid_similarity": item.centroid_similarity,
                         "reason": item.reason,
+                        "fusion": "and",
+                        "gates_fired": ["siglip2", "ccip"],
+                        "siglip2_gate": {
+                            "fired": True,
+                            "reason": item.siglip_reason,
+                            "average_similarity": item.average_similarity,
+                            "centroid_similarity": item.centroid_similarity,
+                            "threshold": item.threshold,
+                        },
+                        "ccip_gate": {
+                            "fired": True,
+                            "reason": item.ccip_reason,
+                            "core_difference": item.ccip_difference,
+                            "relative_threshold": item.ccip_threshold,
+                            "same_character_difference_threshold": (
+                                CCIP_SAME_CHARACTER_DIFFERENCE_THRESHOLD
+                            ),
+                            "model_id": CCIP_MODEL_ID,
+                            "model_variant": CCIP_MODEL_VARIANT,
+                        },
                         "hierarchy_config_hash": hierarchy_config_hash,
                     },
                     severity="medium",
@@ -660,7 +701,7 @@ class ClusteringRepository:
                 delete(Evidence).where(
                     Evidence.task_id == task_id,
                     Evidence.sample_id.in_(batch),
-                    Evidence.source == CHARACTER_ROLE_EVIDENCE_SOURCE,
+                    Evidence.code == CHARACTER_ROLE_EVIDENCE_CODE,
                 )
             )
 
@@ -670,7 +711,7 @@ class ClusteringRepository:
         session.execute(
             delete(Evidence).where(
                 Evidence.task_id == task_id,
-                Evidence.source == CHARACTER_ROLE_EVIDENCE_SOURCE,
+                Evidence.code == CHARACTER_ROLE_EVIDENCE_CODE,
             )
         )
         session.execute(

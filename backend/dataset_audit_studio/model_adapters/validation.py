@@ -62,6 +62,17 @@ def validate_file_container(path: Path, file_format: str) -> None:
             raise ModelSchemaError(f"JSON model file must contain an object: {path.name}")
     elif file_format == "safetensors":
         inspect_safetensors(path)
+    elif file_format == "onnx":
+        _validate_onnx_container(path)
+
+
+def _validate_onnx_container(path: Path) -> None:
+    try:
+        prefix = path.read_bytes()[:64]
+    except OSError as error:
+        raise ModelSchemaError(f"ONNX model file is unreadable: {path.name}") from error
+    if not prefix or prefix[:1] in b"<{[#":
+        raise ModelSchemaError(f"ONNX model file is not a binary protobuf: {path.name}")
 
 
 def inspect_safetensors(path: Path) -> tuple[dict[str, str], dict[str, tuple[int, ...]]]:

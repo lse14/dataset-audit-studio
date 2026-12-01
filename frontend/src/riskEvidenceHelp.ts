@@ -38,7 +38,8 @@ const RISK_EVIDENCE_HELP: Record<string, RiskEvidenceHelp> = {
   },
   character_role_outlier: {
     label: '角色一致性异常',
-    explanation: '与同角色图片差异较大，建议确认是否为同一角色。',
+    explanation:
+      '只有 SigLIP2 和 CCIP 都认为这张图偏离同文件夹角色时才会标出。CCIP 面向单人动漫图，对发型比发色和肤色更敏感，也不会给出角色名字。请人工确认是否为同一角色。',
   },
   cross_artist_duplicate: {
     label: '跨画师重复',

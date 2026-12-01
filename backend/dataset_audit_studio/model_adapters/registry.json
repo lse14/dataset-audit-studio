@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "registry_version": "2026-10-29.1",
+  "registry_version": "2026-12-01.1",
   "evidence_sources": [
     "https://huggingface.co/api/models/lse14/lse14-scorer/revision/655377cb813d35291a2010031f724e778b7d80dd?blobs=true",
     "https://huggingface.co/api/models/RedRocket/Hydra/revision/a7a4606cf07b742ec402c60fb641db898eaeeb2e?blobs=true",
@@ -14,7 +14,8 @@
     "https://huggingface.co/api/models/heathcliff01/Kaloscope2.0/revision/8d93704a0c260c23187f30f591c9e29c79807d44?blobs=true",
     "https://huggingface.co/api/models/heathcliff01/Kaloscope3.0-preview/revision/5e4bfa229619b7c459ec126283827373df9de564?blobs=true",
     "https://github.com/spawner1145/comfyui-lsnet/commit/416d945e65b81ced93f1e762349d790ca92106b1",
-    "https://huggingface.co/api/models/OwensLab/commfor-model-384/revision/6076002bf0d9dd37537f965ee2f06f826c333b61?blobs=true"
+    "https://huggingface.co/api/models/OwensLab/commfor-model-384/revision/6076002bf0d9dd37537f965ee2f06f826c333b61?blobs=true",
+    "https://huggingface.co/api/models/deepghs/ccip_onnx/revision/eb2acdd29af1703388d3d0c04221add322bc9110?blobs=true"
   ],
   "models": [
     {
@@ -444,6 +445,43 @@
         }
       ],
       "loader": "ppocrv5_server_rec_v1",
+      "dependencies": [],
+      "replaceable": false,
+      "replacement_schema": null
+    },
+    {
+      "id": "ccip_caformer_24_randaug_pruned",
+      "display_name": "DeepGHS CCIP Caformer 24 RandAug Pruned",
+      "purpose": "character_identity",
+      "source": {
+        "kind": "huggingface",
+        "repository": "deepghs/ccip_onnx",
+        "revision": "eb2acdd29af1703388d3d0c04221add322bc9110",
+        "homepage": "https://huggingface.co/deepghs/ccip_onnx",
+        "license": "openrail",
+        "remote_code_allowed": false
+      },
+      "files": [
+        {
+          "path": "ccip-caformer-24-randaug-pruned/metrics.json",
+          "size": 147,
+          "sha256": "b5535577288e22940b853192cd1661e45c7615b7d89b49a8745c2c81685552d4",
+          "format": "json"
+        },
+        {
+          "path": "ccip-caformer-24-randaug-pruned/model_feat.onnx",
+          "size": 150248245,
+          "sha256": "4ea118d16496274f4f6e08d3afc768cc592389e8f7f32f8732ce2215c228ac5f",
+          "format": "onnx"
+        },
+        {
+          "path": "ccip-caformer-24-randaug-pruned/model_metrics.onnx",
+          "size": 1649,
+          "sha256": "7e4646fdfbe369ad485b227ec47ac4092c98b8deef3af44e19fdbd8ba7bc25c1",
+          "format": "onnx"
+        }
+      ],
+      "loader": "ccip_character_identity_onnx_v1",
       "dependencies": [],
       "replaceable": false,
       "replacement_schema": null

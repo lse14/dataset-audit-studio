@@ -13,6 +13,9 @@ from dataset_audit_studio.app.modular_clustering import (
 from dataset_audit_studio.app.modular_clustering_process import (
     run_modular_clustering_component_subprocess,
 )
+from dataset_audit_studio.components.cluster_hierarchy.ccip import (
+    character_runtime_model_ids,
+)
 from dataset_audit_studio.core.component_registry import ComponentRegistry
 from dataset_audit_studio.core.model_assets import RuntimeAssets, select_runtime_assets
 from dataset_audit_studio.database.enums import TaskStatus
@@ -46,10 +49,15 @@ def build_clustering_component_plan(
     *,
     registry: ComponentRegistry = COMPONENT_REGISTRY,
 ) -> tuple[ClusteringComponentPlan, ...]:
+    profile = task_config.get("profile")
     return tuple(
         ClusteringComponentPlan(
             resolved.definition.manifest.id,
-            resolved.definition.model_ids(resolved.config),
+            character_runtime_model_ids(
+                profile,
+                resolved.definition.manifest.id,
+                resolved.definition.model_ids(resolved.config),
+            ),
         )
         for resolved in registry.resolve_task_config(task_config)
         if resolved.definition.manifest.id in MODULAR_CLUSTERING_COMPONENT_IDS

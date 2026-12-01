@@ -47,6 +47,7 @@ SUPPORTED_LOADERS = frozenset(
         "openai_clip_vit_l14_v1",
         "ppocrv5_server_det_v1",
         "ppocrv5_server_rec_v1",
+        "ccip_character_identity_onnx_v1",
         "siglip2_image_embeddings_v1",
         "siglip_watermark_classifier_v1",
         "torchvision_vgg19_gram_v1",
@@ -65,6 +66,7 @@ class RegistryFile(BaseModel):
     format: Literal[
         "csv",
         "json",
+        "onnx",
         "pytorch_weights_only",
         "safetensors",
         "torchscript_pinned",

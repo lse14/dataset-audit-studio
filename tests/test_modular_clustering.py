@@ -22,6 +22,9 @@ from dataset_audit_studio.clustering.repository import (
     EMBEDDING_ARTIFACT_KIND,
     ClusteringRepository,
 )
+from dataset_audit_studio.components.cluster_hierarchy.algorithm import (
+    character_consistency_config_payload,
+)
 from dataset_audit_studio.components.cluster_hierarchy.config import HierarchyConfig
 from dataset_audit_studio.components.cluster_hierarchy.contracts import ClusterPlanNode
 from dataset_audit_studio.components.semantic_embedding.contracts import (
@@ -227,6 +230,17 @@ class _EmbeddingRuntime:
 
     def close(self) -> None:
         self.closed = True
+
+
+def _character_ccip_differences(samples):
+    matrix = np.full((len(samples), len(samples)), 0.04, dtype=np.float32)
+    np.fill_diagonal(matrix, 0.0)
+    for index, sample in enumerate(samples):
+        if sample.relative_path.endswith(("image-5.png", "image-11.png")):
+            matrix[index, :] = 0.46
+            matrix[:, index] = 0.46
+            matrix[index, index] = 0.0
+    return matrix
 
 
 class _CharacterEmbeddingRuntime(_EmbeddingRuntime):
@@ -588,6 +602,7 @@ def test_character_profile_hierarchy_generates_role_review_candidates(
     service = ModularClusteringComponentService(
         task_service,
         embedding_runtime_factory=lambda _config, _assets: runtime,
+        ccip_difference_provider=_character_ccip_differences,
         project_root=tmp_path,
     )
     order = ("embedding.semantic", "cluster.hierarchy")
@@ -629,12 +644,13 @@ def test_character_profile_hierarchy_generates_role_review_candidates(
         "siglip2-naflex-image-processor-v1"
     )
     assert len(evidence.metadata_json["embedding_identity_hash"]) == 64
-    assert evidence.metadata_json["algorithm_config"] == {
-        "minimum_scope_size": 4,
-        "outlier_sigma": 2.2,
-        "max_iterations": 2,
-        "minimum_centroid_similarity": 0.72,
-    }
+    assert evidence.metadata_json["algorithm_config"] == (
+        character_consistency_config_payload()
+    )
+    assert evidence.metadata_json["gates_fired"] == ["siglip2", "ccip"]
+    assert evidence.metadata_json["ccip_gate"]["model_variant"] == (
+        "ccip-caformer-24-randaug-pruned"
+    )
     assert len(evidence.metadata_json["algorithm_config_hash"]) == 64
     checkpoints = task_service.list_checkpoints(
         task_id,

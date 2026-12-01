@@ -5,11 +5,21 @@ import json
 import math
 from collections import defaultdict, deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import faiss
 import numpy as np
 
+from dataset_audit_studio.components.cluster_hierarchy.ccip import (
+    CCIP_FUSION,
+    CCIP_INPUT_SIZE,
+    CCIP_MAX_ITERATIONS,
+    CCIP_MISSING_POLICY,
+    CCIP_MODEL_ID,
+    CCIP_MODEL_VARIANT,
+    CCIP_OUTLIER_SIGMA,
+    CCIP_SAME_CHARACTER_DIFFERENCE_THRESHOLD,
+)
 from dataset_audit_studio.components.cluster_hierarchy.config import HierarchyConfig
 from dataset_audit_studio.components.cluster_hierarchy.contracts import ClusterPlanNode
 
@@ -27,21 +37,47 @@ class CharacterScopeAssessment:
     core_member: bool
     review_required: bool
     reason: str
+    siglip_review_required: bool | None = None
+    siglip_reason: str | None = None
+    ccip_difference: float | None = None
+    ccip_threshold: float | None = None
+    ccip_review_required: bool | None = None
+    ccip_reason: str | None = None
 
 
-CHARACTER_CONSISTENCY_ALGORITHM_VERSION = "siglip2_character_consistency_v2"
+@dataclass(frozen=True)
+class CcipScopeAssessment:
+    sample_id: str
+    core_difference: float
+    threshold: float | None
+    core_member: bool
+    review_required: bool
+    reason: str
+
+
+CHARACTER_CONSISTENCY_ALGORITHM_VERSION = "siglip2_ccip_character_consistency_v3"
 _CHARACTER_MINIMUM_SCOPE_SIZE = 4
 _CHARACTER_OUTLIER_SIGMA = 2.2
 _CHARACTER_MAX_ITERATIONS = 2
 _CHARACTER_MINIMUM_CENTROID_SIMILARITY = 0.72
 
 
-def character_consistency_config_payload() -> dict[str, int | float]:
+def character_consistency_config_payload() -> dict[str, int | float | str]:
     return {
         "minimum_scope_size": _CHARACTER_MINIMUM_SCOPE_SIZE,
         "outlier_sigma": _CHARACTER_OUTLIER_SIGMA,
         "max_iterations": _CHARACTER_MAX_ITERATIONS,
         "minimum_centroid_similarity": _CHARACTER_MINIMUM_CENTROID_SIMILARITY,
+        "fusion": CCIP_FUSION,
+        "ccip_model_id": CCIP_MODEL_ID,
+        "ccip_model_variant": CCIP_MODEL_VARIANT,
+        "ccip_input_size": CCIP_INPUT_SIZE,
+        "ccip_outlier_sigma": CCIP_OUTLIER_SIGMA,
+        "ccip_max_iterations": CCIP_MAX_ITERATIONS,
+        "ccip_same_character_difference_threshold": (
+            CCIP_SAME_CHARACTER_DIFFERENCE_THRESHOLD
+        ),
+        "ccip_missing_policy": CCIP_MISSING_POLICY,
     }
 
 
@@ -162,6 +198,162 @@ def analyze_character_scope(
         )
         for index, sample_id in enumerate(sample_ids)
     )
+
+
+def analyze_character_consistency(
+    sample_ids: tuple[str, ...],
+    embeddings: np.ndarray,
+    ccip_differences: np.ndarray | None = None,
+) -> tuple[CharacterScopeAssessment, ...]:
+    """Fuse SigLIP2 and CCIP. A review flag requires both gates.
+
+    Folders smaller than the minimum scope keep ``insufficient_scope_size`` and
+    do not consult CCIP. When CCIP features are missing, malformed, or not
+    finite, every sample stays unflagged (``ccip_features_unavailable``). A
+    partial gate must not create new ``character_role_outlier`` evidence.
+    """
+
+    siglip = analyze_character_scope(sample_ids, embeddings)
+    if siglip and siglip[0].reason == "insufficient_scope_size":
+        return siglip
+    matrix = _usable_ccip_differences(ccip_differences, len(sample_ids))
+    if matrix is None:
+        return tuple(
+            replace(
+                item,
+                review_required=False,
+                core_member=True,
+                reason="ccip_features_unavailable",
+                siglip_review_required=item.review_required,
+                siglip_reason=item.reason,
+                ccip_review_required=False,
+                ccip_reason="ccip_features_unavailable",
+            )
+            for item in siglip
+        )
+    ccip = analyze_ccip_scope(sample_ids, matrix)
+    fused: list[CharacterScopeAssessment] = []
+    for siglip_item, ccip_item in zip(siglip, ccip, strict=True):
+        both = siglip_item.review_required and ccip_item.review_required
+        if both:
+            reason = "both_gates_character_outlier"
+        elif siglip_item.review_required:
+            reason = "siglip2_only_outlier"
+        elif ccip_item.review_required:
+            reason = "ccip_only_outlier"
+        else:
+            reason = "character_core_member"
+        fused.append(
+            replace(
+                siglip_item,
+                core_member=not both,
+                review_required=both,
+                reason=reason,
+                siglip_review_required=siglip_item.review_required,
+                siglip_reason=siglip_item.reason,
+                ccip_difference=ccip_item.core_difference,
+                ccip_threshold=ccip_item.threshold,
+                ccip_review_required=ccip_item.review_required,
+                ccip_reason=ccip_item.reason,
+            )
+        )
+    return tuple(fused)
+
+
+def analyze_ccip_scope(
+    sample_ids: tuple[str, ...],
+    differences: np.ndarray,
+) -> tuple[CcipScopeAssessment, ...]:
+    """Flag a sample only when its CCIP core difference is relatively and absolutely high.
+
+    ``differences`` is the official pairwise CCIP metric (lower means more
+    similar). The absolute gate is the published same-character threshold for
+    this model. The relative gate uses the shared character sigma on mean
+    difference to the iterative core.
+    """
+
+    matrix = np.asarray(differences, dtype=np.float64)
+    count = len(sample_ids)
+    if matrix.shape != (count, count):
+        raise ValueError("CCIP differences do not match the character scope")
+    if count < _CHARACTER_MINIMUM_SCOPE_SIZE:
+        scores = _mean_ccip_difference(matrix, np.ones(count, dtype=bool))
+        return tuple(
+            CcipScopeAssessment(
+                sample_id=sample_id,
+                core_difference=float(scores[index]),
+                threshold=None,
+                core_member=True,
+                review_required=False,
+                reason="insufficient_scope_size",
+            )
+            for index, sample_id in enumerate(sample_ids)
+        )
+    active = np.ones(count, dtype=bool)
+    for _iteration in range(CCIP_MAX_ITERATIONS):
+        scores = _mean_ccip_difference(matrix, active)
+        reference = scores[active]
+        threshold = float(
+            reference.mean(dtype=np.float64)
+            + CCIP_OUTLIER_SIGMA * reference.std(dtype=np.float64)
+        )
+        candidates = active & (scores > threshold)
+        if not np.any(candidates) or int(active.sum() - candidates.sum()) < 2:
+            break
+        active[candidates] = False
+    scores = _mean_ccip_difference(matrix, active)
+    reference = scores[active]
+    threshold = float(
+        reference.mean(dtype=np.float64)
+        + CCIP_OUTLIER_SIGMA * reference.std(dtype=np.float64)
+    )
+    above_scope = (~active) | (scores > threshold + 1e-6)
+    above_absolute = scores > CCIP_SAME_CHARACTER_DIFFERENCE_THRESHOLD
+    review = above_scope & above_absolute
+    return tuple(
+        CcipScopeAssessment(
+            sample_id=sample_id,
+            core_difference=float(scores[index]),
+            threshold=threshold,
+            core_member=not bool(review[index]),
+            review_required=bool(review[index]),
+            reason=(
+                "ccip_difference_above_scope_threshold"
+                if review[index]
+                else "ccip_core_member"
+            ),
+        )
+        for index, sample_id in enumerate(sample_ids)
+    )
+
+
+def _usable_ccip_differences(
+    differences: np.ndarray | None,
+    count: int,
+) -> np.ndarray | None:
+    if differences is None:
+        return None
+    matrix = np.asarray(differences)
+    if matrix.shape != (count, count) or matrix.dtype.kind not in "fiu":
+        return None
+    values = matrix.astype(np.float64, copy=False)
+    if not np.isfinite(values).all():
+        return None
+    return values
+
+
+def _mean_ccip_difference(differences: np.ndarray, active: np.ndarray) -> np.ndarray:
+    active_indices = np.flatnonzero(active)
+    count = len(active_indices)
+    if count == 0:
+        raise ValueError("CCIP scope has no active members")
+    reference = differences[:, active_indices]
+    totals = reference.sum(axis=1, dtype=np.float64)
+    divisor = np.full(differences.shape[0], count, dtype=np.float64)
+    if count > 1:
+        totals[active_indices] -= differences[active_indices, active_indices]
+        divisor[active_indices] = count - 1
+    return (totals / divisor).astype(np.float64)
 
 
 def _centroid_and_representative(
