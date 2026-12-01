@@ -7,6 +7,9 @@ from dataset_audit_studio.adapters.component_run_repository import (
 )
 from dataset_audit_studio.app.component_catalog import component_phase_map
 from dataset_audit_studio.app.component_execution import ComponentExecutionCatalog
+from dataset_audit_studio.components.cluster_hierarchy.ccip import (
+    character_runtime_model_ids,
+)
 from dataset_audit_studio.core.component_contracts import ComponentRunRequest
 from dataset_audit_studio.core.component_registry import ComponentRegistry
 from dataset_audit_studio.database.enums import ComponentRunState, TaskStatus
@@ -100,7 +103,11 @@ class RegistryTaskRunner:
                 execution_epoch=token.execution_epoch,
                 normalized_config=item.config.model_dump(mode="json"),
                 component_order=active_ids,
-                runtime_model_ids=item.definition.model_ids(item.config),
+                runtime_model_ids=character_runtime_model_ids(
+                    task.config.get("profile"),
+                    component_id,
+                    item.definition.model_ids(item.config),
+                ),
             )
             try:
                 result = self.execution.execute(request)

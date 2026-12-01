@@ -17,6 +17,30 @@
     {
       "files": [
         {
+          "path": "ccip-caformer-24-randaug-pruned/metrics.json",
+          "sha256": "b5535577288e22940b853192cd1661e45c7615b7d89b49a8745c2c81685552d4",
+          "size": 147
+        },
+        {
+          "path": "ccip-caformer-24-randaug-pruned/model_feat.onnx",
+          "sha256": "4ea118d16496274f4f6e08d3afc768cc592389e8f7f32f8732ce2215c228ac5f",
+          "size": 150248245
+        },
+        {
+          "path": "ccip-caformer-24-randaug-pruned/model_metrics.onnx",
+          "sha256": "7e4646fdfbe369ad485b227ec47ac4092c98b8deef3af44e19fdbd8ba7bc25c1",
+          "size": 1649
+        }
+      ],
+      "id": "ccip_caformer_24_randaug_pruned",
+      "license": "openrail",
+      "remote_code_allowed": false,
+      "revision": "eb2acdd29af1703388d3d0c04221add322bc9110",
+      "source": "https://huggingface.co/deepghs/ccip_onnx"
+    },
+    {
+      "files": [
+        {
           "path": "model.safetensors",
           "sha256": "b89f36275f3bf5e2b040eee36597a8f19db051bff9a473a9cf7b2466284fb387",
           "size": 87262324

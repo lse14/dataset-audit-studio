@@ -48,6 +48,7 @@ No model weight is bundled with the source tree. The local downloader installs o
 | Watermark Detection SigLIP2 | <https://huggingface.co/prithivMLmods/Watermark-Detection-SigLIP2/tree/ce32ed8fe48872dd7d15e1db2602a0d50ddceae0> | Apache-2.0 |
 | PP-OCRv5 server detection | <https://huggingface.co/PaddlePaddle/PP-OCRv5_server_det_safetensors/tree/cbea9f3c3254c6ff7b0016cfbf90549e1ad4c5bb> | Apache-2.0 |
 | PP-OCRv5 server recognition | <https://huggingface.co/PaddlePaddle/PP-OCRv5_server_rec_safetensors/tree/542979d7cc3791732bb12af35313a6840952d79f> | Apache-2.0 |
+| DeepGHS CCIP Caformer 24 RandAug Pruned | <https://huggingface.co/deepghs/ccip_onnx/tree/eb2acdd29af1703388d3d0c04221add322bc9110/ccip-caformer-24-randaug-pruned> | OpenRAIL |
 
 The vendored LSNet architecture under `backend/dataset_audit_studio/components/artist_style/_lsnet/` is derived from <https://github.com/spawner1145/comfyui-lsnet> commit `416d945e65b81ced93f1e762349d790ca92106b1`, licensed GPL-3.0. The project is distributed under GPL-3.0-only; the local PyTorch SKA fallback is a project modification of that architecture integration.
 

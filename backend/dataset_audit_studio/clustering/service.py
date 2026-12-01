@@ -38,6 +38,12 @@ from dataset_audit_studio.clustering.types import (
 from dataset_audit_studio.components.cluster_hierarchy.algorithm import (
     character_consistency_config_payload,
 )
+from dataset_audit_studio.components.cluster_hierarchy.ccip_runtime import (
+    CcipDifferenceProvider,
+    CcipOnnxRuntime,
+    ccip_model_digest,
+    scope_character_ccip_differences,
+)
 from dataset_audit_studio.core.profile_contracts import DatasetProfile
 from dataset_audit_studio.database.enums import TaskStatus
 from dataset_audit_studio.jobs.errors import InvalidTaskTransition, StaleWorkerToken
@@ -69,12 +75,14 @@ class SemanticClusterer:
         *,
         repository: ClusteringRepository | None = None,
         runtime_factory: RuntimeFactory | None = None,
+        ccip_difference_provider: CcipDifferenceProvider | None = None,
         project_root: Path = PROJECT_ROOT,
     ) -> None:
         self.tasks = tasks
         self.project_root = project_root.resolve(strict=False)
         self.repository = repository or ClusteringRepository(project_root=project_root)
         self.runtime_factory = runtime_factory or self._default_runtime_factory
+        self.ccip_difference_provider = ccip_difference_provider
         self.shards = EmbeddingShardStore(project_root=project_root)
         self.sae_store = SAEStore(project_root=project_root)
 
@@ -170,6 +178,7 @@ class SemanticClusterer:
                 raise RuntimeError("Registered embedding checkpoint artifact is missing")
             registered_shards.append(shard)
         total_progress = len(samples) * 2
+        ccip_runtime: CcipOnnxRuntime | None = None
 
         try:
             for shard_index in range(next_shard, len(shard_ranges)):
@@ -300,7 +309,10 @@ class SemanticClusterer:
                 else None
             )
             character_consistency = (
-                self.repository.character_consistency_metadata(registered_shards)
+                self.repository.character_consistency_metadata(
+                    registered_shards,
+                    ccip_model_sha256=ccip_model_digest(assets),
+                )
                 if character_consistency_enabled and registered_shards
                 else None
             )
@@ -462,6 +474,9 @@ class SemanticClusterer:
             completed_cluster_samples = sum(
                 len(scope.sample_indices) for scope in scopes[:next_scope]
             )
+            ccip_runtime = None
+            if character_consistency_enabled and self.ccip_difference_provider is None:
+                ccip_runtime = CcipOnnxRuntime.open(assets)
             for scope_index in range(next_scope, len(scopes)):
                 scope = scopes[scope_index]
                 if embeddings is None:
@@ -473,6 +488,16 @@ class SemanticClusterer:
                 else:
                     local_embeddings = embeddings[list(scope.sample_indices)]
                 local_keys = tuple(samples[index].relative_path for index in scope.sample_indices)
+                local_samples = tuple(samples[index] for index in scope.sample_indices)
+                local_ccip = (
+                    scope_character_ccip_differences(
+                        local_samples,
+                        runtime=ccip_runtime,
+                        provider=self.ccip_difference_provider,
+                    )
+                    if character_consistency_enabled
+                    else None
+                )
                 try:
                     nodes = hierarchical_clusters(
                         local_embeddings,
@@ -534,6 +559,7 @@ class SemanticClusterer:
                     current_scope=scope,
                     current_nodes=nodes,
                     current_embeddings=local_embeddings,
+                    current_ccip=local_ccip,
                     prepare=not clusters_prepared,
                 ) -> None:
                     assert semantic_embedding_identity is not None
@@ -547,6 +573,7 @@ class SemanticClusterer:
                         hierarchy_config_hash=hierarchy_hash,
                         prepare=prepare,
                         character_consistency=character_consistency,
+                        ccip_differences=current_ccip,
                         semantic_duplicate_threshold=config.semantic_duplicate_threshold,
                         embedding_identity=semantic_embedding_identity,
                     )
@@ -608,6 +635,8 @@ class SemanticClusterer:
         finally:
             if runtime is not None:
                 runtime.close()
+            if ccip_runtime is not None:
+                ccip_runtime.close()
 
     @staticmethod
     def _default_runtime_factory(

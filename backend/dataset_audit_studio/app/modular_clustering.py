@@ -33,6 +33,12 @@ from dataset_audit_studio.components.cluster_hierarchy.algorithm import (
     character_consistency_config_payload,
     hierarchical_clusters,
 )
+from dataset_audit_studio.components.cluster_hierarchy.ccip_runtime import (
+    CcipDifferenceProvider,
+    CcipOnnxRuntime,
+    ccip_model_digest,
+    scope_character_ccip_differences,
+)
 from dataset_audit_studio.components.cluster_hierarchy.config import HierarchyConfig
 from dataset_audit_studio.components.sae_analysis.config import SparseAutoencoderConfig
 from dataset_audit_studio.components.sae_analysis.runtime import (
@@ -85,6 +91,7 @@ class ModularClusteringComponentService:
         repository: ClusteringRepository | None = None,
         embedding_runtime_factory: EmbeddingRuntimeFactory | None = None,
         sae_trainer: SAETrainer = train_sparse_autoencoder,
+        ccip_difference_provider: CcipDifferenceProvider | None = None,
         project_root: Path = PROJECT_ROOT,
     ) -> None:
         self.tasks = tasks
@@ -93,6 +100,7 @@ class ModularClusteringComponentService:
         self.embedding_runtime_factory = (
             embedding_runtime_factory or self._default_embedding_runtime
         )
+        self.ccip_difference_provider = ccip_difference_provider
         self.sae_trainer = sae_trainer
         self.shards = EmbeddingShardStore(project_root=project_root)
         self.sae_store = SAEStore(project_root=project_root)
@@ -156,7 +164,7 @@ class ModularClusteringComponentService:
                 token, task, config, samples, checkpoints, component_order
             )
         return self._run_hierarchy(
-            token, task, config, samples, checkpoints, component_order
+            token, task, config, samples, checkpoints, assets, component_order
         )
 
     def _run_embedding(
@@ -509,6 +517,7 @@ class ModularClusteringComponentService:
         config: ClusteringConfig,
         samples: tuple[EmbeddingSample, ...],
         checkpoints,
+        assets: RuntimeAssets,
         component_order: tuple[str, ...],
     ) -> ModularClusteringSummary:
         shards, embedding_cursor = self._embedding_artifacts(task.id, samples, checkpoints)
@@ -533,10 +542,16 @@ class ModularClusteringComponentService:
             character_config_hash = character_consistency_config_hash()
         hierarchy_hash = self._digest(hierarchy_payload)
         character_consistency = (
-            self.repository.character_consistency_metadata(shards)
+            self.repository.character_consistency_metadata(
+                shards,
+                ccip_model_sha256=ccip_model_digest(assets),
+            )
             if character_consistency_enabled and shards
             else None
         )
+        ccip_runtime: CcipOnnxRuntime | None = None
+        if character_consistency_enabled and self.ccip_difference_provider is None:
+            ccip_runtime = CcipOnnxRuntime.open(assets)
         identity_digest = self._digest(
             {
                 "component": HIERARCHY_COMPONENT_ID,
@@ -558,6 +573,8 @@ class ModularClusteringComponentService:
         if not 0 <= next_scope <= len(scopes):
             raise ValueError("Hierarchy checkpoint scope is invalid")
         if last is not None and last.cursor.get("component_complete") is True:
+            if ccip_runtime is not None:
+                ccip_runtime.close()
             return self._summary(
                 task.id,
                 HIERARCHY_COMPONENT_ID,
@@ -572,6 +589,8 @@ class ModularClusteringComponentService:
         batch_index = self._next_batch_index(checkpoints)
         completed = sum(len(scope.sample_indices) for scope in scopes[:next_scope])
         if not scopes:
+            if ccip_runtime is not None:
+                ccip_runtime.close()
             cursor = self._hierarchy_cursor(
                 identity_digest,
                 hierarchy_hash,
@@ -619,6 +638,16 @@ class ModularClusteringComponentService:
                 self.shards.load,
             )
             local_keys = tuple(samples[index].relative_path for index in scope.sample_indices)
+            local_samples = tuple(samples[index] for index in scope.sample_indices)
+            local_ccip = (
+                scope_character_ccip_differences(
+                    local_samples,
+                    runtime=ccip_runtime,
+                    provider=self.ccip_difference_provider,
+                )
+                if character_consistency_enabled
+                else None
+            )
             try:
                 nodes = hierarchical_clusters(
                     local_embeddings,
@@ -659,6 +688,8 @@ class ModularClusteringComponentService:
                     len(samples),
                     {**cursor, "control_only": True},
                 )
+                if ccip_runtime is not None:
+                    ccip_runtime.close()
                 return self._summary(
                     task.id,
                     HIERARCHY_COMPONENT_ID,
@@ -692,6 +723,7 @@ class ModularClusteringComponentService:
                 current_nodes=nodes,
                 current_embeddings=local_embeddings,
                 current_semantic_groups=prepared_semantic_groups,
+                current_ccip=local_ccip,
                 prepare=not prepared,
             ) -> None:
                 self.repository.persist_cluster_scope(
@@ -704,6 +736,7 @@ class ModularClusteringComponentService:
                     hierarchy_config_hash=hierarchy_hash,
                     prepare=prepare,
                     character_consistency=character_consistency,
+                    ccip_differences=current_ccip,
                     semantic_duplicate_threshold=component_config.semantic_duplicate_threshold,
                     embedding_identity=embedding_identity,
                     prepared_semantic_groups=current_semantic_groups,
@@ -724,6 +757,8 @@ class ModularClusteringComponentService:
             batch_index += 1
             prepared = True
             if result.control_state != "continue":
+                if ccip_runtime is not None:
+                    ccip_runtime.close()
                 return self._summary(
                     task.id,
                     HIERARCHY_COMPONENT_ID,
@@ -735,6 +770,8 @@ class ModularClusteringComponentService:
                     complete,
                     result.task.status,
                 )
+        if ccip_runtime is not None:
+            ccip_runtime.close()
         return self._summary(
             task.id,
             HIERARCHY_COMPONENT_ID,

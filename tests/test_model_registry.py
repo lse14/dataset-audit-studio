@@ -12,9 +12,9 @@ from pydantic import ValidationError
 
 def test_default_registry_is_complete_pinned_and_code_free() -> None:
     registry = DEFAULT_REGISTRY
-    assert len(registry.all()) == 14
-    assert sum(model.total_size for model in registry.all()) == 12_502_700_418
-    assert registry.document.registry_version == "2026-10-29.1"
+    assert len(registry.all()) == 15
+    assert sum(model.total_size for model in registry.all()) == 12_652_950_459
+    assert registry.document.registry_version == "2026-12-01.1"
     assert len(registry.digest) == 64
 
     for model in registry.all():
@@ -87,7 +87,9 @@ def test_legacy_tagger_runtime_is_not_a_project_dependency() -> None:
     pyproject = Path(__file__).parents[1] / "pyproject.toml"
     dependencies = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["dependencies"]
 
-    assert all("onnxruntime" not in dependency.casefold() for dependency in dependencies)
+    folded = [dependency.casefold() for dependency in dependencies]
+    assert all("wd14" not in dependency for dependency in folded)
+    assert any(dependency.startswith("onnxruntime") for dependency in folded)
 
 
 @pytest.mark.parametrize(
