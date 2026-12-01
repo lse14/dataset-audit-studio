@@ -347,6 +347,7 @@ function purposeLabel(value: string) {
   const labels: Record<string, string> = {
     aesthetic_and_domain: '美学 / 目标域',
     ai_detection: 'AI 图检测',
+    character_identity: '角色一致性',
     image_embeddings: '图像向量',
     style_analysis: '画风分析',
     watermark_detection: '水印证据',
