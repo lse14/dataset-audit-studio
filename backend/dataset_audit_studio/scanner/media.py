@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 import av
 import pillow_avif  # noqa: F401 - registers AVIF with Pillow
@@ -16,6 +18,9 @@ from dataset_audit_studio.scanner.types import DiscoveredMedia
 
 ImageFile.LOAD_TRUNCATED_IMAGES = False
 EXIF_ORIENTATION = 274
+# A bounded set of locks coalesces identical frames without retaining every
+# digest seen in a long scan.
+_FRAME_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
 class MediaDecodeError(RuntimeError):
@@ -94,10 +99,19 @@ def _write_extracted_frame(
 ) -> str:
     root.mkdir(parents=True, exist_ok=True)
     destination = root / f"{source_sha256}.png"
-    if not destination.is_file():
-        part = destination.with_suffix(".png.part")
-        image.save(part, format="PNG", optimize=False)
-        os.replace(part, destination)
+    with _FRAME_LOCKS[hash(destination) % len(_FRAME_LOCKS)]:
+        if not destination.is_file():
+            part = destination.with_suffix(f".{uuid4().hex}.png.part")
+            try:
+                image.save(part, format="PNG", optimize=False)
+                if not destination.is_file():
+                    try:
+                        os.replace(part, destination)
+                    except PermissionError:
+                        if not destination.is_file():
+                            raise
+            finally:
+                part.unlink(missing_ok=True)
     return destination.relative_to(project_root.resolve(strict=False)).as_posix()
 
 

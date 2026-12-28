@@ -16,6 +16,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 
 BASELINE_REVISION = "0001_clean_slate_schema"
+CURRENT_REVISION = "0002_export_scale"
 LEGACY_REVISION = "0007_export_run_input_snapshot"
 RETIRED_MODELS = {"StageMembership", "Export", "LatentEntry"}
 RETIRED_TABLES = {"stage_memberships", "exports", "latent_entries"}
@@ -26,6 +27,7 @@ CURRENT_TABLES = {
     "component_runs",
     "evidence",
     "export_runs",
+    "export_run_snapshots",
     "model_results",
     "phase_checkpoints",
     "resolution_assessments",
@@ -64,13 +66,14 @@ def _insert_task_state(
         )
 
 
-def test_clean_slate_schema_has_one_baseline_revision() -> None:
+def test_clean_slate_schema_has_one_baseline_and_scale_upgrade() -> None:
     versions = Path(models.__file__).parent / "migrations" / "versions"
 
     assert sorted(path.name for path in versions.glob("*.py")) == [
-        "0001_clean_slate_schema.py"
+        f"{BASELINE_REVISION}.py",
+        f"{CURRENT_REVISION}.py",
     ]
-    assert migration_head() == BASELINE_REVISION
+    assert migration_head() == CURRENT_REVISION
 
 
 def test_clean_slate_schema_removes_retired_runtime_definitions() -> None:

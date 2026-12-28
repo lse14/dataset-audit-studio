@@ -16,8 +16,11 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
+    select,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from dataset_audit_studio.database.base import Base, TimestampMixin, UTCDateTime, utc_now
 from dataset_audit_studio.database.enums import (
@@ -288,7 +291,8 @@ class ModelResult(Base):
 class Evidence(Base):
     __tablename__ = "evidence"
     __table_args__ = (
-        Index("ix_evidence_task_code", "task_id", "code"),
+        Index("ix_evidence_task_code_sample", "task_id", "code", "sample_id", "id"),
+        Index("ix_evidence_task_severity", "task_id", "severity"),
         Index("ix_evidence_code_value", "task_id", "code", "value_number"),
     )
 
@@ -427,6 +431,16 @@ class Artifact(TimestampMixin, Base):
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
 
+class ExportRunSnapshot(Base):
+    """Immutable, potentially large input kept off the progress row."""
+
+    __tablename__ = "export_run_snapshots"
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("export_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
 class ExportRun(TimestampMixin, Base):
     __tablename__ = "export_runs"
     __table_args__ = (
@@ -485,7 +499,12 @@ class ExportRun(TimestampMixin, Base):
     )
     checkpoint_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     input_digest: Mapped[str | None] = mapped_column(String(64))
-    input_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    _legacy_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        "input_snapshot_json", JSON, deferred=True
+    )
+    _snapshot: Mapped[ExportRunSnapshot | None] = relationship(
+        cascade="all, delete-orphan", passive_deletes=True
+    )
     execution_epoch: Mapped[int] = mapped_column(Integer, default=0)
     progress_current: Mapped[int] = mapped_column(BigInteger, default=0)
     progress_total: Mapped[int | None] = mapped_column(BigInteger)
@@ -499,6 +518,31 @@ class ExportRun(TimestampMixin, Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    @hybrid_property
+    def input_snapshot_json(self) -> dict[str, Any] | None:
+        return self._snapshot.payload if self._snapshot is not None else self._legacy_snapshot
+
+    @input_snapshot_json.inplace.setter
+    def _set_snapshot(self, payload: dict[str, Any] | None) -> None:
+        self._legacy_snapshot = None
+        if payload is None:
+            self._snapshot = None
+        elif self._snapshot is None:
+            self._snapshot = ExportRunSnapshot(payload=payload)
+        else:
+            self._snapshot.payload = payload
+
+    @input_snapshot_json.inplace.expression
+    @classmethod
+    def _snapshot_expression(cls):
+        current = (
+            select(ExportRunSnapshot.payload)
+            .where(ExportRunSnapshot.run_id == cls.id)
+            .correlate(cls)
+            .scalar_subquery()
+        )
+        return func.coalesce(current, cls._legacy_snapshot)
 
 
 class TaskEvent(Base):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -13,11 +14,13 @@ def is_reparse(path: Path) -> bool:
     )
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, progress: Callable[[], None] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
+            if progress is not None:
+                progress()
     return digest.hexdigest()
 
 

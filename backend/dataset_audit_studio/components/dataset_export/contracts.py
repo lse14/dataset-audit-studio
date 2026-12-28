@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
+from itertools import accumulate
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +66,11 @@ class ExportPlan:
     datasets: tuple[DatasetSummary, ...]
     input_digest: str
     aesthetic_bin_plan: AestheticBinPlan | None = None
+
+    @cached_property
+    def byte_offsets(self) -> tuple[int, ...]:
+        """Bytes through each restart cursor, computed once for the whole plan."""
+        return tuple(accumulate((item.size_bytes for item in self.files), initial=0))
 
 
 @dataclass(frozen=True)

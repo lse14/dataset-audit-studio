@@ -1,20 +1,43 @@
 from __future__ import annotations
 
+import pytest
 from dataset_audit_studio.database.base import Base
 from dataset_audit_studio.database.migrate import (
     check_database_schema,
+    downgrade_database,
     migration_head,
+    upgrade_database,
 )
 from dataset_audit_studio.database.models import TaskConfig
 from dataset_audit_studio.database.session import Database
-from sqlalchemy import inspect, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.exc import IntegrityError
 
-BASELINE_REVISION = "0001_clean_slate_schema"
+CURRENT_REVISION = "0002_export_scale"
+
+
+def test_export_migration_is_atomic_and_retryable(database: Database) -> None:
+    downgrade_database(database, "0001_clean_slate_schema")
+    before = inspect(database.engine).get_indexes("evidence")
+
+    def interrupt(conn, cursor, statement, params, context, executemany):
+        if "CREATE TABLE export_run_snapshots" in statement:
+            raise RuntimeError("simulated interruption after index changes")
+
+    event.listen(database.engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="simulated interruption"):
+            upgrade_database(database)
+    finally:
+        event.remove(database.engine, "before_cursor_execute", interrupt)
+    assert inspect(database.engine).get_indexes("evidence") == before
+    assert not inspect(database.engine).has_table("export_run_snapshots")
+    upgrade_database(database)
+    check_database_schema(database)
 
 
 def test_baseline_database_has_current_schema_and_diagnostics(database: Database) -> None:
-    assert migration_head() == BASELINE_REVISION
+    assert migration_head() == CURRENT_REVISION
     actual_tables = set(inspect(database.engine).get_table_names())
     assert actual_tables == {"alembic_version", *Base.metadata.tables}
     diagnostics = database.diagnostics()
@@ -24,7 +47,7 @@ def test_baseline_database_has_current_schema_and_diagnostics(database: Database
 
     with database.engine.connect() as connection:
         revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert revision == BASELINE_REVISION
+    assert revision == CURRENT_REVISION
     check_database_schema(database)
 
 

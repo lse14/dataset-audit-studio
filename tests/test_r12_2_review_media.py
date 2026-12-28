@@ -428,11 +428,12 @@ def test_audit_status_filters_apply_before_totals_and_group_pagination(
     assert risk_pending.json()["items"][0]["sample_id"] == sample_ids["charlie"]
     assert style_exclude.json()["total"] == 1
     assert style_exclude.json()["items"][0]["sample_id"] == sample_ids["bravo"]
-    assert style_pending.json()["total"] == 2
-    assert {item["sample_id"] for item in style_pending.json()["items"]} == {
+    # Delta already has a human exclusion from the aesthetics audit.
+    assert style_pending.json()["total"] == 1
+    assert style_pending.json()["approved_exclude"] == 1
+    assert [item["sample_id"] for item in style_pending.json()["items"]] == [
         sample_ids["charlie"],
-        sample_ids["delta"],
-    }
+    ]
     assert aesthetic_exclude.json()["total"] == 1
     assert aesthetic_exclude.json()["items"][0]["sample_id"] == sample_ids["delta"]
     assert aesthetic_pending.json()["total"] == 1

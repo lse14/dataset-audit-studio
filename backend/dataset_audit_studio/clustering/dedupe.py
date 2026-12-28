@@ -17,10 +17,10 @@ class _UnionFind:
         self.parent = {value: value for value in values}
 
     def find(self, value: int) -> int:
-        parent = self.parent[value]
-        if parent != value:
-            self.parent[value] = self.find(parent)
-        return self.parent[value]
+        while value != self.parent[value]:
+            self.parent[value] = self.parent[self.parent[value]]
+            value = self.parent[value]
+        return value
 
     def union(self, left: int, right: int) -> None:
         left_root = self.find(left)
@@ -122,18 +122,31 @@ def visual_duplicate_groups(
     ]
     if len(valid) < 2:
         return ()
-    tree = _BKNode(int(phashes[valid[0]] or "0", 16), valid[0])
+    first = valid[0]
+    first_hash = int(phashes[first] or "0", 16)
+    tree = _BKNode(first_hash, first)
+    colors = {first: int(colorhashes[first] or "0", 16)}
+    representatives = {(first_hash, colors[first]): first}
     union = _UnionFind(valid)
     for index in valid[1:]:
         if heartbeat is not None:
             heartbeat()
         phash = int(phashes[index] or "0", 16)
+        color = int(colorhashes[index] or "0", 16)
+        # Equal hash pairs have exactly the same neighbours. Keep one BK
+        # tree entry per pair and retain every index in the union, including
+        # later inputs that may outrank the first representative.
+        existing = representatives.get((phash, color))
+        if existing is not None:
+            if phash_max_distance >= 0 and colorhash_max_distance >= 0:
+                union.union(index, existing)
+            continue
+        representatives[phash, color] = index
+        colors[index] = color
         matches: list[int] = []
         tree.query(phash, phash_max_distance, matches)
-        color = int(colorhashes[index] or "0", 16)
         for match in matches:
-            other_color = int(colorhashes[match] or "0", 16)
-            if (color ^ other_color).bit_count() <= colorhash_max_distance:
+            if (color ^ colors[match]).bit_count() <= colorhash_max_distance:
                 union.union(index, match)
         tree.add(phash, index)
     return _as_groups("visual", union.groups(), rank)

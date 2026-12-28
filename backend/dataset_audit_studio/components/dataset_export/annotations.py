@@ -14,7 +14,6 @@ def plan_paired_annotations(
     source_root: Path,
     destination_image: PurePosixPath,
 ) -> tuple[PlannedFile, ...]:
-    resolved_root = source_root.resolve(strict=True)
     files: list[PlannedFile] = []
     for suffix in ANNOTATION_SUFFIXES:
         candidate = image_source.with_suffix(suffix)
@@ -23,7 +22,7 @@ def plan_paired_annotations(
         if is_reparse(candidate):
             raise RuntimeError(f"Annotation file is unsafe: {candidate}")
         source = candidate.resolve(strict=True)
-        source.relative_to(resolved_root)
+        source.relative_to(source_root.resolve(strict=True))
         if not source.is_file():
             raise RuntimeError(f"Annotation file is not regular: {source}")
         files.append(

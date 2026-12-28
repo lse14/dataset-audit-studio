@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from time import monotonic
@@ -121,12 +122,23 @@ class DatasetScanner:
         checkpoints.sort(key=lambda item: item.batch_index)
         latest = checkpoints[-1] if checkpoints else None
 
+        last_discovery_heartbeat = monotonic()
+
+        def renew_discovery() -> None:
+            nonlocal last_discovery_heartbeat
+            now = monotonic()
+            if now - last_discovery_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
+                self.tasks.heartbeat(token, lease_seconds=300)
+                last_discovery_heartbeat = now
+
         if latest is None:
+            validated = None
             if _builtin_profile(task.config) is not None:
-                validate_builtin_profile_input_layout(
+                validated = validate_builtin_profile_input_layout(
                     source_root,
                     config,
                     project_root=self.project_root,
+                    progress=renew_discovery,
                 )
             manifest, discovery = build_manifest(
                 task.id,
@@ -134,6 +146,8 @@ class DatasetScanner:
                 task.config_hash,
                 config,
                 project_root=self.project_root,
+                discovery=validated if config.recursive else None,
+                progress=renew_discovery,
             )
             start_index = 0
             counters = {key: 0 for key in COUNTER_KEYS}
@@ -144,6 +158,7 @@ class DatasetScanner:
                 cursor,
                 source_root=source_root,
                 config_hash=task.config_hash,
+                progress=renew_discovery,
             )
             start_index = int(cursor.get("next_index", 0))
             counters = {
@@ -525,6 +540,7 @@ class DatasetScanner:
         *,
         source_root: Path,
         config_hash: str,
+        progress: Callable[[], None] | None = None,
     ) -> tuple[ManifestInfo, DiscoveryResult]:
         relative_path = str(cursor.get("manifest_path", ""))
         expected_sha = str(cursor.get("manifest_sha256", ""))
@@ -535,6 +551,7 @@ class DatasetScanner:
             expected_config_hash=config_hash,
             expected_sha256=expected_sha,
             project_root=self.project_root,
+            progress=progress,
         )
 
     def _complete_or_honor_control(

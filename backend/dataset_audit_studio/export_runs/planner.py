@@ -7,6 +7,8 @@ import re
 import unicodedata
 from base64 import b64decode, b64encode
 from collections import defaultdict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -18,9 +20,6 @@ from dataset_audit_studio.components.dataset_export.contracts import (
     DatasetSummary,
     ExportPlan,
     PlannedFile,
-)
-from dataset_audit_studio.core.dataset_artifacts import (
-    DatasetSample,
 )
 from dataset_audit_studio.core.file_integrity import file_identity_matches, sha256_file
 from dataset_audit_studio.database.models import (
@@ -60,9 +59,12 @@ class RunPlan:
 class _PendingExportFile:
     destination_relative: str
     kind: str
-    source_path: Path
+    source_relative: str
+    source_sha256: str
+    source_size: int
+    source_mtime_ns: int
+    frame_relative: str | None = None
     transcode_format: str | None = None
-    conversion_relative_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -83,7 +85,6 @@ class _PendingRunPlan:
     canonical_sample_ids: list[str]
     dataset_roots: tuple[str, ...]
     pending_files: tuple[_PendingExportFile, ...]
-    annotation_requests: tuple[tuple[Path, PurePosixPath], ...]
 
 
 class ExportRunPlanner:
@@ -91,9 +92,11 @@ class ExportRunPlanner:
 
     def __init__(self, database: Database, *, project_root: Path | None = None) -> None:
         self.database = database
-        self.project_root = project_root.resolve(strict=False) if project_root else None
+        self.project_root = (project_root or PROJECT_ROOT).resolve(strict=False)
 
-    def build(self, export_run_id: str) -> RunPlan:
+    def build(
+        self, export_run_id: str, *, progress: Callable[[], None] | None = None
+    ) -> RunPlan:
         with self.database.read_session() as session:
             run = session.get(ExportRun, export_run_id)
             if run is None:
@@ -120,7 +123,7 @@ class ExportRunPlanner:
                     "export_legacy_payload_unsupported",
                     "Export run has no immutable input snapshot",
                 )
-            return self._build_snapshot(task, run, snapshot, self._run_settings(run))
+            return self._build_snapshot(task, run, snapshot, self._run_settings(run), progress)
 
     def preview(
         self,
@@ -183,7 +186,7 @@ class ExportRunPlanner:
                     "keep_annotation_files": bool(export.get("keep_annotation_files", True)),
                 },
             )
-        planned = self.finalize_plan(pending)
+        planned = self.finalize_plan(pending, snapshot=False)
         summary = planned.summary
         return ExportRunPreview(
             task_id=task_id,
@@ -305,7 +308,14 @@ class ExportRunPlanner:
     def plan_current(
         self, session, task: Task, config: TaskConfig, settings: dict[str, Any]
     ) -> _PendingRunPlan:
-        source_root = Path(task.source_root).resolve(strict=True)
+        try:
+            source_root = Path(task.source_root).resolve(strict=True)
+            if not source_root.is_dir():
+                raise NotADirectoryError(task.source_root)
+        except OSError as error:
+            raise ExportRunError(
+                "export_source_missing", "Source directory is unavailable. Restore it and rescan."
+            ) from error
         rows = session.scalars(
             select(Sample)
             .where(Sample.task_id == task.id, Sample.scan_state == "valid")
@@ -388,10 +398,11 @@ class ExportRunPlanner:
                 output_name = f"1_{base}"
             else:
                 output_name = source_identifier
-            normalized = self._folder_key(output_name)
-            if normalized in output_names and output_names[normalized] != source_identifier:
-                raise ExportRunError("export_collision", "Output folders collide after mapping")
-            output_names[normalized] = source_identifier
+            if not folder.get("excluded"):
+                normalized = self._folder_key(output_name)
+                if normalized in output_names and output_names[normalized] != source_identifier:
+                    raise ExportRunError("export_collision", "Output folders collide after mapping")
+                output_names[normalized] = source_identifier
             folder.update(
                 {
                     "output_folder": output_name,
@@ -407,7 +418,6 @@ class ExportRunPlanner:
         if settings["sample_seen_mode"] == "auto" and target is None:
             target = 0
         pending_files: list[_PendingExportFile] = []
-        annotation_requests: list[tuple[Path, PurePosixPath]] = []
         dataset_roots: list[str] = []
         image_format = normalize_image_format(settings.get("image_format", "original"))
         used_converted_paths: set[str] = set()
@@ -418,52 +428,45 @@ class ExportRunPlanner:
                 continue
             output_folder = folder["output_folder"]
             dataset_roots.append(output_folder)
+            if image_format == "original":
+                # Reserve originals first, even when their GIF names sort before PNG.
+                used_converted_paths.update(
+                    self._folder_key(
+                        PurePosixPath(output_folder, *folder["suffixes"][row.id]).as_posix()
+                    )
+                    for row in folder["rows"]
+                    if not row.export_requires_render and row.relative_path.lower().endswith(".png")
+                )
             for row in sorted(
                 folder["rows"],
                 key=lambda item: (item.relative_path.casefold(), item.relative_path, item.id),
             ):
-                sample = self._sample(task, row)
-                if not file_identity_matches(
-                    sample.source_path,
-                    size_bytes=sample.source_size,
-                    mtime_ns=sample.source_mtime_ns,
-                    sha256=sample.source_sha256,
-                ):
-                    raise ExportRunError(
-                        "export_source_hash_mismatch",
-                        f"Source identity changed: {row.relative_path}",
-                    )
-                source = sample.image_path if sample.export_requires_render else sample.source_path
                 relative = PurePosixPath(output_folder, *folder["suffixes"][row.id])
-                if sample.export_requires_render:
-                    relative = relative.with_suffix(".png")
-                if image_format == "original":
-                    pending_files.append(
-                        _PendingExportFile(
-                            relative.as_posix(),
-                            "rendered_image" if sample.export_requires_render else "source_image",
-                            source,
-                        )
+                if row.export_requires_render and not row.extracted_frame_path:
+                    raise ExportRunError(
+                        "export_source_missing", f"Missing frame for {row.relative_path}. Rescan."
                     )
-                else:
+                if image_format != "original" or row.export_requires_render:
                     relative = self._converted_destination(
                         relative,
                         source_relative=PurePosixPath(*folder["suffixes"][row.id]),
-                        image_format=image_format,
+                        image_format=image_format if image_format != "original" else "png",
                         used_paths=used_converted_paths,
                         sample_id=row.id,
                     )
-                    pending_files.append(
-                        _PendingExportFile(
-                            relative.as_posix(),
-                            "converted_image",
-                            source,
-                            transcode_format=image_format,
-                            conversion_relative_path=row.relative_path,
-                        )
+                kind = "rendered_image" if row.export_requires_render else "source_image"
+                pending_files.append(
+                    _PendingExportFile(
+                        relative.as_posix(),
+                        kind if image_format == "original" else "converted_image",
+                        row.relative_path,
+                        row.source_sha256,
+                        row.source_size,
+                        row.source_mtime_ns,
+                        row.extracted_frame_path if row.export_requires_render else None,
+                        image_format if image_format != "original" else None,
                     )
-                if settings.get("keep_annotation_files", True):
-                    annotation_requests.append((sample.source_path, relative))
+                )
         if settings.get("export_excluded", False):
             retained_ids = {row.id for row, _ in retained}
             excluded_rows = [row for row in rows if row.id not in retained_ids]
@@ -480,25 +483,6 @@ class ExportRunPlanner:
             for row in excluded_rows:
                 # Copy the original even when training export would use a rendered frame.
                 self._source_folder(row.relative_path, source_root.name)
-                try:
-                    source = source_root.joinpath(
-                        *PurePosixPath(row.relative_path.replace("\\", "/")).parts
-                    ).resolve(strict=True)
-                    source.relative_to(source_root)
-                except (OSError, ValueError) as error:
-                    raise ExportRunError(
-                        "export_input_changed", "Excluded source path is missing or unsafe"
-                    ) from error
-                if not file_identity_matches(
-                    source,
-                    size_bytes=row.source_size,
-                    mtime_ns=row.source_mtime_ns,
-                    sha256=row.source_sha256,
-                ):
-                    raise ExportRunError(
-                        "export_source_hash_mismatch",
-                        f"Source identity changed: {row.relative_path}",
-                    )
                 original = PurePosixPath(row.relative_path)
                 name = original.name
                 counter = 2
@@ -512,10 +496,11 @@ class ExportRunPlanner:
                 used_stems.add(self._folder_key(PurePosixPath(name).stem))
                 destination = PurePosixPath("_excluded", name)
                 pending_files.append(
-                    _PendingExportFile(destination.as_posix(), "excluded_image", source)
+                    _PendingExportFile(
+                        destination.as_posix(), "excluded_image", row.relative_path,
+                        row.source_sha256, row.source_size, row.source_mtime_ns,
+                    )
                 )
-                if keep_annotations:
-                    annotation_requests.append((source, destination))
         folder_summaries = tuple(
             {key: value for key, value in folder.items() if key not in {"rows", "suffixes"}}
             for folder in sorted(
@@ -554,67 +539,103 @@ class ExportRunPlanner:
             canonical_sample_ids=[row.id for row, _ in retained],
             dataset_roots=tuple(dataset_roots),
             pending_files=tuple(pending_files),
-            annotation_requests=tuple(annotation_requests),
         )
 
-    def finalize_plan(self, pending: _PendingRunPlan) -> RunPlan:
-        files: list[PlannedFile] = []
-        for item in pending.pending_files:
-            if item.transcode_format is not None:
-                try:
-                    encoded = cached_encode_export_image(item.source_path, item.transcode_format)
-                except (OSError, ValueError) as error:
+    @staticmethod
+    def _checked_path(root: Path, relative: str, *, label: str) -> Path:
+        try:
+            path = (root / relative).resolve(strict=True)
+            path.relative_to(root)
+            if not path.is_file():
+                raise FileNotFoundError(relative)
+            return path
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ExportRunError(
+                "export_source_missing", f"{label} missing or unsafe: {relative}. Rescan the task."
+            ) from error
+
+    def finalize_plan(self, pending: _PendingRunPlan, *, snapshot: bool = True) -> RunPlan:
+        def prepare(item: _PendingExportFile) -> list[PlannedFile]:
+            files: list[PlannedFile] = []
+            source = self._checked_path(pending.source_root, item.source_relative, label="Source")
+            if not file_identity_matches(
+                source,
+                size_bytes=item.source_size,
+                mtime_ns=item.source_mtime_ns,
+                sha256=item.source_sha256,
+            ):
+                raise ExportRunError(
+                    "export_source_hash_mismatch",
+                    f"Source identity changed: {item.source_relative}. Rescan the task.",
+                )
+            image = (
+                self._checked_path(self.project_root, item.frame_relative, label="Extracted frame")
+                if item.frame_relative else source
+            )
+            try:
+                if item.transcode_format is not None:
+                    encoded = cached_encode_export_image(
+                        image, item.transcode_format,
+                        expected_sha256=None if item.frame_relative else item.source_sha256,
+                    )
+                    digest, size = hashlib.sha256(encoded).hexdigest(), len(encoded)
+                elif item.frame_relative:
+                    digest, size = sha256_file(image), image.stat().st_size
+                else:
+                    # Already compared byte-for-byte with the scan, including
+                    # stat checks on both sides of the hash.
+                    digest, size = item.source_sha256, item.source_size
+                files.append(
+                    PlannedFile(
+                        item.destination_relative, digest, size, item.kind,
+                        source_path=image, transcode_format=item.transcode_format,
+                    )
+                )
+                if pending.settings.get("keep_annotation_files", True):
+                    files.extend(
+                        plan_paired_annotations(
+                            image_source=source,
+                            source_root=pending.source_root,
+                            destination_image=PurePosixPath(item.destination_relative),
+                        )
+                    )
+            except (OSError, RuntimeError, ValueError) as error:
+                if item.transcode_format and not isinstance(error, FileNotFoundError):
                     raise ExportRunError(
                         "export_image_conversion_failed",
-                        f"Unable to convert image: {item.conversion_relative_path}",
+                        f"Unable to convert image: {item.source_relative}",
                     ) from error
-                files.append(
-                    PlannedFile(
-                        item.destination_relative,
-                        hashlib.sha256(encoded).hexdigest(),
-                        len(encoded),
-                        item.kind,
-                        source_path=item.source_path,
-                        transcode_format=item.transcode_format,
-                    )
-                )
-            else:
-                files.append(
-                    PlannedFile(
-                        item.destination_relative,
-                        sha256_file(item.source_path),
-                        item.source_path.stat().st_size,
-                        item.kind,
-                        source_path=item.source_path,
-                    )
-                )
-        for image_source, destination_image in pending.annotation_requests:
-            files.extend(
-                plan_paired_annotations(
-                    image_source=image_source,
-                    source_root=pending.source_root,
-                    destination_image=destination_image,
-                )
-            )
+                raise ExportRunError(
+                    "export_input_changed", f"Source or annotation changed: {item.source_relative}"
+                ) from error
+            return files
+
+        files: list[PlannedFile] = []
+        items = pending.pending_files
+        if len(items) < 256 or any(item.transcode_format is not None for item in items):
+            for item in items:
+                files.extend(prepare(item))
+        else:
+            # Bound queued work and decoded memory. map yields results (and
+            # errors) in source order so parallel I/O never changes the digest.
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="export-verify") as pool:
+                for start in range(0, len(items), 256):
+                    for prepared in pool.map(prepare, items[start : start + 256]):
+                        files.extend(prepared)
         files = self._dedupe_files(files)
         minimum = pending.settings["minimum_resolution"]
+        totals: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        for item in files:
+            entry = totals[item.destination_relative.partition("/")[0]]
+            entry[0] += 1
+            entry[1] += item.size_bytes
         datasets = tuple(
             DatasetSummary(
                 stage=1,
                 resolution=minimum,
                 relative_root=output_folder,
-                file_count=sum(
-                    1
-                    for item in files
-                    if item.destination_relative == output_folder
-                    or item.destination_relative.startswith(output_folder + "/")
-                ),
-                byte_count=sum(
-                    item.size_bytes
-                    for item in files
-                    if item.destination_relative == output_folder
-                    or item.destination_relative.startswith(output_folder + "/")
-                ),
+                file_count=totals[output_folder][0],
+                byte_count=totals[output_folder][1],
             )
             for output_folder in pending.dataset_roots
         )
@@ -689,7 +710,7 @@ class ExportRunPlanner:
                 }
                 for item in files
             ],
-        }
+        } if snapshot else None
         return RunPlan(
             plan=ExportPlan(
                 files=tuple(files),
@@ -712,15 +733,18 @@ class ExportRunPlanner:
                 [
                     item.destination_relative,
                     item.kind,
-                    item.source_path.as_posix(),
+                    item.source_relative,
+                    item.source_sha256,
+                    item.source_size,
+                    item.source_mtime_ns,
+                    item.frame_relative,
                     item.transcode_format,
                 ]
                 for item in pending.pending_files
             ],
-            "annotations": [
-                [source.as_posix(), destination.as_posix()]
-                for source, destination in pending.annotation_requests
-            ],
+            "source_root": str(pending.source_root),
+            "config_revision": pending.task_config_revision,
+            "config_hash": pending.config_hash,
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -732,6 +756,7 @@ class ExportRunPlanner:
         run: ExportRun,
         snapshot: dict[str, Any],
         settings: dict[str, Any],
+        progress: Callable[[], None] | None = None,
     ) -> RunPlan:
         if snapshot.get("schema") != "export.run.input.v2":
             raise ExportRunError(
@@ -774,6 +799,8 @@ class ExportRunPlanner:
         source_root = Path(task.source_root).resolve(strict=False)
         files: list[PlannedFile] = []
         for item in entries:
+            if progress:
+                progress()
             if not isinstance(item, dict):
                 raise ExportRunError(
                     "export_input_changed", "Export input snapshot file is invalid"
@@ -846,10 +873,11 @@ class ExportRunPlanner:
         )
 
     def _snapshot_source_ref(self, source_path: Path, *, source_root: Path) -> dict[str, str]:
-        resolved = source_path.resolve(strict=False)
+        # All image and annotation paths were resolved by finalize_plan.
+        resolved = source_path
         for kind, root in (
-            ("task_source", source_root.resolve(strict=False)),
-            ("project_cache", (self.project_root or PROJECT_ROOT).resolve(strict=False)),
+            ("task_source", source_root),
+            ("project_cache", self.project_root),
         ):
             try:
                 relative = resolved.relative_to(root)
@@ -876,9 +904,9 @@ class ExportRunPlanner:
         if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
             raise ExportRunError("export_input_changed", "Export source identity is invalid")
         root = (
-            source_root.resolve(strict=False)
+            source_root
             if kind == "task_source"
-            else (self.project_root or PROJECT_ROOT).resolve(strict=False)
+            else self.project_root
         )
         source_path = root.joinpath(*relative.parts).resolve(strict=False)
         try:
@@ -1069,31 +1097,3 @@ class ExportRunPlanner:
                     )
                 )
         return evidence
-
-    def _sample(self, task: Task, row: Sample) -> DatasetSample:
-        source_root = Path(task.source_root).resolve(strict=True)
-        source_path = source_root.joinpath(*Path(row.relative_path).parts).resolve(strict=True)
-        source_path.relative_to(source_root)
-        if row.extracted_frame_path is None:
-            image_path = source_path
-        else:
-            if self.project_root is None:
-                raise ExportRunError(
-                    "export_input_changed", "Export run requires a configured project root"
-                )
-            image_path = self.project_root.joinpath(*Path(row.extracted_frame_path).parts).resolve(
-                strict=True
-            )
-            image_path.relative_to(self.project_root)
-        return DatasetSample(
-            sample_id=row.id,
-            relative_path=row.relative_path,
-            artist_scope=row.artist_scope,
-            source_path=source_path,
-            image_path=image_path,
-            source_size=row.source_size,
-            source_mtime_ns=row.source_mtime_ns,
-            source_sha256=row.source_sha256,
-            pixel_sha256=row.pixel_sha256 or "",
-            export_requires_render=row.export_requires_render,
-        )

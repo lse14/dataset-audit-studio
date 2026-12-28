@@ -408,6 +408,18 @@ class EligibilityResolver:
                 ResolutionAssessment.eligible.is_(True),
             )
             samples_query = samples_query.where(Sample.id.in_(eligible_samples))
+        # An AI decision made *after* analysis must not shrink the input
+        # cohort of every style score. A recorded score proves membership.
+        # Rebuild the hash from sample pixels and the current analysis config
+        # below, so stale or incomplete evidence still fails closed.
+        analyzed = select(Evidence.sample_id).where(
+            Evidence.task_id == task_id,
+            Evidence.code == "artist_style_score",
+            Evidence.source == "artist_style_v1",
+        )
+        analyzed_scopes = select(Sample.artist_scope).where(
+            Sample.task_id == task_id, Sample.id.in_(analyzed)
+        )
         excluded_ai = select(ReviewDecision.sample_id).where(
             ReviewDecision.task_id == task_id,
             ReviewDecision.category == "ai_generated",
@@ -423,7 +435,8 @@ class EligibilityResolver:
             Evidence.value_number < Evidence.threshold_number,
         )
         samples_query = samples_query.where(
-            ~Sample.id.in_(excluded_ai),
+            Sample.id.in_(analyzed)
+            | (~Sample.artist_scope.in_(analyzed_scopes) & ~Sample.id.in_(excluded_ai)),
             ~Sample.id.in_(outside_domain),
         )
         scopes: dict[str, list[Sample]] = defaultdict(list)
@@ -480,6 +493,7 @@ class EligibilityResolver:
             .order_by(Evidence.code, Evidence.sample_id, Evidence.id)
         ).all()
         groups: dict[tuple[str, str], set[str]] = defaultdict(set)
+        sizes: dict[tuple[str, str], list[Any]] = defaultdict(list)
         for evidence in evidence_rows:
             metadata = evidence.metadata_json if isinstance(evidence.metadata_json, dict) else {}
             group_key = metadata.get("group_key")
@@ -499,15 +513,11 @@ class EligibilityResolver:
                     "export_duplicate_evidence_invalid",
                     "Duplicate evidence provenance is invalid",
                 )
-            groups[(evidence.code, group_key)].add(evidence.sample_id)
-        for (code, group_key), members in groups.items():
-            declared = [
-                row.metadata_json.get("group_size")
-                for row in evidence_rows
-                if row.code == code
-                and isinstance(row.metadata_json, dict)
-                and row.metadata_json.get("group_key") == group_key
-            ]
+            group_id = (evidence.code, group_key)
+            groups[group_id].add(evidence.sample_id)
+            sizes[group_id].append(metadata.get("group_size"))
+        for group_id, members in groups.items():
+            declared = sizes[group_id]
             if len(members) < 2 or any(value != len(members) for value in declared):
                 raise ExportRunError(
                     "export_duplicate_evidence_invalid",
@@ -539,6 +549,7 @@ class EligibilityResolver:
             keys_by_root[root].add(f"{code}:{group_key}")
         by_id = {row.id: row for row in rows}
         summaries: list[dict[str, Any]] = []
+        warnings: set[str] = set()
         for root in sorted(connected):
             members = tuple(sorted(connected[root]))
             member_outcomes = [outcomes[sample_id] for sample_id in members]
@@ -552,30 +563,31 @@ class EligibilityResolver:
                 for sample_id in members
                 if outcomes[sample_id].decision == "approved_keep"
             ]
-            representative: str | None = None
-            if not keeps:
-                candidates = [
-                    sample_id for sample_id in members if outcomes[sample_id].reason is None
-                ]
-                if candidates:
-                    representative = min(
-                        candidates,
-                        key=lambda sample_id: (
-                            -self._area(by_id[sample_id]),
-                            by_id[sample_id].relative_path.casefold(),
-                            by_id[sample_id].relative_path,
-                            sample_id,
-                        ),
-                    )
-                    for sample_id in candidates:
-                        if sample_id != representative:
-                            outcome = outcomes[sample_id]
-                            outcomes[sample_id] = EligibilityOutcome(
-                                "duplicate_non_representative",
-                                outcome.decision_id,
-                                outcome.decision,
-                                representative,
-                            )
+            candidates = [
+                sample_id for sample_id in members if outcomes[sample_id].reason is None
+            ]
+            representative = None
+            if candidates:
+                representative = min(
+                    keeps or candidates,
+                    key=lambda sample_id: (
+                        -self._area(by_id[sample_id]),
+                        by_id[sample_id].relative_path.casefold(),
+                        by_id[sample_id].relative_path,
+                        sample_id,
+                    ),
+                )
+                if len(keeps) > 1:
+                    warnings.add("duplicate_multiple_manual_keeps")
+                for sample_id in candidates:
+                    outcome = outcomes[sample_id]
+                    if sample_id != representative and outcome.decision != "approved_keep":
+                        outcomes[sample_id] = EligibilityOutcome(
+                            "duplicate_non_representative",
+                            outcome.decision_id,
+                            outcome.decision,
+                            representative,
+                        )
             summaries.append(
                 {
                     "group_keys": sorted(keys_by_root[root]),
@@ -584,7 +596,7 @@ class EligibilityResolver:
                     "representative_sample_id": representative,
                 }
             )
-        return tuple(summaries), (), duplicate_provenance
+        return tuple(summaries), tuple(sorted(warnings)), duplicate_provenance
 
     @staticmethod
     def _evidence_identity(

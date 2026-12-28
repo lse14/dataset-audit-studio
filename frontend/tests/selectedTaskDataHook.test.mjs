@@ -121,7 +121,7 @@ test('selected-task data hook preserves the profile success path and latest sequ
   assert.match(source, /setEvents\(eventList\.items\)/)
   assert.match(source, /setComponentRuns\(runList\.items\)/)
   assert.match(source, /setTaskDataTaskId\(taskId\)/)
-  assert.match(source, /return eventList\.latest_sequence/)
+  assert.match(source, /return eventList\.next_after/)
 })
 
 test('selected-task data hook clears an invalid selected task and preserves error notification', async () => {
@@ -204,10 +204,10 @@ test('selected-task data hook ignores a stale overlapping load that resolves las
   const fresh = result.loadTaskData('task-1')
   assert.equal(eventLists.length, 2)
 
-  eventLists[1].resolve({ items: [{ id: 'fresh' }], latest_sequence: 20 })
+  eventLists[1].resolve({ items: [{ id: 'fresh' }], next_after: 20, latest_sequence: 21 })
   assert.equal(await fresh, 20)
 
-  eventLists[0].resolve({ items: [{ id: 'stale' }], latest_sequence: 10 })
+  eventLists[0].resolve({ items: [{ id: 'stale' }], next_after: 10, latest_sequence: 11 })
   assert.equal(await stale, null)
 
   assert.deepEqual(globalThis[RACE_HARNESS_KEY].states[2].value, [{ id: 'fresh' }])

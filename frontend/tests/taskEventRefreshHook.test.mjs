@@ -108,7 +108,7 @@ function createLifecycleHarness(loadTaskData) {
     policy,
     ports: {
       clearTimeout: timers.clearTimeout,
-      createRefreshPolicy: () => policy,
+      createRefreshPolicy: ({ scheduleRefresh }) => Object.assign(policy, { onEvent: scheduleRefresh }),
       loadTaskData,
       openStream(taskId, after, nextHandlers) {
         opened.push({ after, taskId })

@@ -218,6 +218,11 @@ export default function App() {
 
     const completionPrompt = createCompletionPrompt(selectedTask)
     const enteredCompleted = isCompletionTransition(selectedTask, previousStatus)
+    if (completionPrompt && page === completionPrompt.targetPage) {
+      seenStatusPrompts.current.add(completionPrompt.key)
+      setStatusPrompt(null)
+      return
+    }
     if (completionPrompt !== null && enteredCompleted) {
       if (seenStatusPrompts.current.has(completionPrompt.key)) {
         setStatusPrompt((current) =>
@@ -318,6 +323,15 @@ export default function App() {
   }
   const onAuditChanged = async () => {
     if (selectedTaskId) await loadTaskData(selectedTaskId)
+  }
+  const onRewriteConfirmed = (task: Task) => {
+    // This version records the user's own confirmation. A slow or rejected
+    // release must leave the retry action accessible in the same workspace.
+    const prompt = createReviewGatePrompt(task)
+    if (prompt) {
+      seenStatusPrompts.current.add(prompt.key)
+      setStatusPrompt((current) => current?.key === prompt.key ? null : current)
+    }
   }
   const renderNavItem = (item: PageDefinition, nested = false) => {
     const Icon = item.icon
@@ -502,7 +516,14 @@ export default function App() {
                 task={selectedTask}
               />
             ) : null}
-            {page === 'exports' ? <ExportsPage key={selectedTaskId ?? 'none'} task={selectedTask} /> : null}
+            {page === 'exports' ? (
+              <ExportsPage
+                key={selectedTaskId ?? 'none'}
+                task={selectedTask}
+                onChanged={onAuditChanged}
+                onRewriteConfirmed={onRewriteConfirmed}
+              />
+            ) : null}
             {page === 'models' ? (
               <ModelsPage
                 components={components}

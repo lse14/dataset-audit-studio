@@ -32,6 +32,7 @@ export function previewExportRun(taskId: string, input: ExportRunSettings): Prom
 export function listExportRuns(
   taskId: string,
   { offset, limit }: { offset: number; limit: number },
+  signal?: AbortSignal,
 ): Promise<ExportRunList> {
-  return request<ExportRunList>(`/api/tasks/${taskId}/export-runs?offset=${offset}&limit=${limit}`)
+  return request<ExportRunList>(`/api/tasks/${taskId}/export-runs?offset=${offset}&limit=${limit}`, signal ? { signal } : undefined)
 }

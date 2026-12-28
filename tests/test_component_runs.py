@@ -174,9 +174,11 @@ def _prepare_exporting_task(
         assert row is not None
         row.status = TaskStatus.EVIDENCE_REVIEW.value
         row.resume_state = None
+    tasks.confirm_rewrite_preview(task.id, preview_digest="a" * 64)
     released = tasks.release_review_gate(
         task.id,
         expected_gate=TaskStatus.EVIDENCE_REVIEW,
+        rewrite_digest="a" * 64,
     )
     assert released.status == TaskStatus.QUEUED.value
     assert released.resume_state == TaskStatus.EXPORTING.value

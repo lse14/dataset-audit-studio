@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 
 from sqlalchemy import delete, or_, select, update
@@ -25,112 +26,134 @@ def prepare_scan(session: Session, task_id: str) -> None:
     session.execute(update(Sample).where(Sample.task_id == task_id).values(scan_state="missing"))
 
 
-def _moved_candidate(
+def _moved_candidates(
     session: Session,
     *,
     task_id: str,
-    source_sha256: str,
+    missing: tuple[ScannedMedia, ...],
     active_paths: set[str],
-) -> Sample | None:
-    if source_sha256 == UNREADABLE_SHA256:
-        return None
-    candidates = session.scalars(
+) -> dict[str, deque[Sample]]:
+    # A previous sample can be consumed by at most one new path. Keep
+    # relative-path order for identical files and reserve all active paths.
+    needed = Counter(
+        item.source_sha256 for item in missing if item.source_sha256 != UNREADABLE_SHA256
+    )
+    moved: dict[str, deque[Sample]] = defaultdict(deque)
+    if not needed:
+        return moved
+    rows = session.scalars(
         select(Sample)
         .where(
             Sample.task_id == task_id,
-            Sample.source_sha256 == source_sha256,
+            Sample.source_sha256.in_(tuple(needed)),
             Sample.scan_state == "missing",
         )
         .order_by(Sample.relative_path)
-    ).all()
-    return next(
-        (candidate for candidate in candidates if candidate.relative_path not in active_paths),
-        None,
+        .execution_options(yield_per=256)
     )
+    for candidate in rows:
+        digest = candidate.source_sha256
+        if digest in needed and candidate.relative_path not in active_paths:
+            moved[digest].append(candidate)
+            needed[digest] -= 1
+            if not needed[digest]:
+                del needed[digest]
+            if not needed:
+                break
+    return moved
 
 
-def _invalidate_pixel_dependent(session: Session, sample_id: str) -> None:
-    for model in (ModelResult, Evidence, ClusterMembership, Artifact):
-        session.execute(delete(model).where(model.sample_id == sample_id))
-    session.execute(
-        update(ReviewDecision)
-        .where(ReviewDecision.sample_id == sample_id, ReviewDecision.is_active.is_(True))
-        .values(is_active=False)
-    )
-
-
-def _replace_scanner_outputs(
-    session: Session,
-    sample: Sample,
-    item: ScannedMedia,
-    *,
-    config_hash: str,
+def _clear_old_outputs(
+    session: Session, *, existing: list[str], changed: list[str], config_hash: str
 ) -> None:
-    session.execute(
-        delete(Evidence).where(
-            Evidence.sample_id == sample.id,
-            or_(
-                Evidence.source == "scanner",
-                Evidence.source.like("technical_metrics_v%"),
-            ),
+    if changed:
+        for model in (ModelResult, Evidence, ClusterMembership, Artifact):
+            session.execute(delete(model).where(model.sample_id.in_(changed)))
+        session.execute(
+            update(ReviewDecision)
+            .where(ReviewDecision.sample_id.in_(changed), ReviewDecision.is_active.is_(True))
+            .values(is_active=False)
         )
-    )
-    session.execute(
-        delete(ResolutionAssessment).where(
-            ResolutionAssessment.sample_id == sample.id,
-            ResolutionAssessment.config_hash == config_hash,
+    if existing:
+        session.execute(
+            delete(Evidence).where(
+                Evidence.sample_id.in_(existing),
+                or_(
+                    Evidence.source == "scanner",
+                    Evidence.source.like("technical_metrics_v%"),
+                ),
+            )
         )
-    )
-
-    for metric in item.evidence:
-        numeric = (
-            float(metric.value)
-            if isinstance(metric.value, (int, float)) and not isinstance(metric.value, bool)
-            else None
-        )
-        threshold_numeric = (
-            float(metric.threshold)
-            if isinstance(metric.threshold, (int, float)) and not isinstance(metric.threshold, bool)
-            else None
-        )
-        algorithm_version = str(metric.metadata.get("algorithm_version", metric.source))
-        session.add(
-            Evidence(
-                task_id=sample.task_id,
-                sample_id=sample.id,
-                code=metric.code,
-                source=metric.source,
-                value_json=metric.value,
-                threshold_json=metric.threshold,
-                value_number=numeric,
-                threshold_number=threshold_numeric,
-                metadata_json=dict(metric.metadata),
-                severity=metric.severity,
-                review_only=metric.review_only,
-                bbox_json=None,
-                algorithm_version=algorithm_version,
+        session.execute(
+            delete(ResolutionAssessment).where(
+                ResolutionAssessment.sample_id.in_(existing),
+                ResolutionAssessment.config_hash == config_hash,
             )
         )
 
-    for assessment in item.resolutions:
-        session.add(
-            ResolutionAssessment(
-                task_id=sample.task_id,
-                sample_id=sample.id,
-                resolution=assessment.resolution,
-                config_hash=config_hash,
-                area_pixels=assessment.area_pixels,
-                minimum_area=assessment.minimum_area,
-                area_pass=assessment.area_pass,
-                bucket_width=assessment.bucket_width,
-                bucket_height=assessment.bucket_height,
-                upscale_factor=assessment.upscale_factor,
-                crop_loss=assessment.crop_loss,
-                aspect_ratio=assessment.aspect_ratio,
-                eligible=assessment.eligible,
-                risk_codes=list(assessment.risk_codes),
+
+def _insert_scanner_outputs(
+    session: Session, pairs: list[tuple[Sample, ScannedMedia]], *, config_hash: str
+) -> None:
+    # Neither scanner output needs generated IDs. Use two executemany calls
+    # per chunk instead of returning each resolution's row ID individually.
+    evidence_rows = []
+    assessments = []
+    for sample, item in pairs:
+        for metric in item.evidence:
+            numeric = (
+                float(metric.value)
+                if isinstance(metric.value, (int, float)) and not isinstance(metric.value, bool)
+                else None
             )
-        )
+            threshold_numeric = (
+                float(metric.threshold)
+                if isinstance(metric.threshold, (int, float))
+                and not isinstance(metric.threshold, bool)
+                else None
+            )
+            algorithm_version = str(metric.metadata.get("algorithm_version", metric.source))
+            evidence_rows.append(
+                {
+                    "task_id": sample.task_id,
+                    "sample_id": sample.id,
+                    "code": metric.code,
+                    "source": metric.source,
+                    "value_json": metric.value,
+                    "threshold_json": metric.threshold,
+                    "value_number": numeric,
+                    "threshold_number": threshold_numeric,
+                    "metadata_json": dict(metric.metadata),
+                    "severity": metric.severity,
+                    "review_only": metric.review_only,
+                    "bbox_json": None,
+                    "algorithm_version": algorithm_version,
+                }
+            )
+
+        for assessment in item.resolutions:
+            assessments.append(
+                {
+                    "task_id": sample.task_id,
+                    "sample_id": sample.id,
+                    "resolution": assessment.resolution,
+                    "config_hash": config_hash,
+                    "area_pixels": assessment.area_pixels,
+                    "minimum_area": assessment.minimum_area,
+                    "area_pass": assessment.area_pass,
+                    "bucket_width": assessment.bucket_width,
+                    "bucket_height": assessment.bucket_height,
+                    "upscale_factor": assessment.upscale_factor,
+                    "crop_loss": assessment.crop_loss,
+                    "aspect_ratio": assessment.aspect_ratio,
+                    "eligible": assessment.eligible,
+                    "risk_codes": list(assessment.risk_codes),
+                }
+            )
+    if evidence_rows:
+        session.execute(Evidence.__table__.insert(), evidence_rows)
+    if assessments:
+        session.execute(ResolutionAssessment.__table__.insert(), assessments)
 
 
 def upsert_scanned_batch(
@@ -142,19 +165,50 @@ def upsert_scanned_batch(
     items: tuple[ScannedMedia, ...],
     algorithm_version: str,
 ) -> None:
-    for item in items:
-        sample = session.scalar(
+    # Bound bind counts independently of the configured inference batch.
+    # All chunks remain in the caller's checkpoint transaction.
+    for start in range(0, len(items), 500):
+        _upsert_chunk(
+            session,
+            task_id=task_id,
+            config_hash=config_hash,
+            active_paths=active_paths,
+            items=items[start : start + 500],
+            algorithm_version=algorithm_version,
+        )
+
+
+def _upsert_chunk(
+    session: Session,
+    *,
+    task_id: str,
+    config_hash: str,
+    active_paths: set[str],
+    items: tuple[ScannedMedia, ...],
+    algorithm_version: str,
+) -> None:
+    current = {
+        sample.relative_path: sample
+        for sample in session.scalars(
             select(Sample).where(
-                Sample.task_id == task_id, Sample.relative_path == item.relative_path
+                Sample.task_id == task_id,
+                Sample.relative_path.in_(tuple(item.relative_path for item in items)),
             )
         )
-        if sample is None:
-            sample = _moved_candidate(
-                session,
-                task_id=task_id,
-                source_sha256=item.source_sha256,
-                active_paths=active_paths,
-            )
+    }
+    moved = _moved_candidates(
+        session,
+        task_id=task_id,
+        active_paths=active_paths,
+        missing=tuple(item for item in items if item.relative_path not in current),
+    )
+    existing: list[str] = []
+    changed: list[str] = []
+    pairs: list[tuple[Sample, ScannedMedia]] = []
+    for item in items:
+        sample = current.get(item.relative_path)
+        if sample is None and (candidates := moved.get(item.source_sha256)):
+            sample = candidates.popleft()
         is_new = sample is None
         if sample is None:
             sample = Sample(
@@ -168,12 +222,13 @@ def upsert_scanned_batch(
                 scan_state=item.scan_state,
             )
             session.add(sample)
-            session.flush()
+        else:
+            existing.append(sample.id)
 
         verified_source = item.source_sha256 != UNREADABLE_SHA256
         pixel_changed = not is_new and verified_source and sample.pixel_sha256 != item.pixel_sha256
         if pixel_changed:
-            _invalidate_pixel_dependent(session, sample.id)
+            changed.append(sample.id)
         sample.relative_path = item.relative_path
         sample.source_size = item.source_size
         sample.source_mtime_ns = item.source_mtime_ns
@@ -196,7 +251,12 @@ def upsert_scanned_batch(
         sample.scan_state = item.scan_state
         sample.scan_algorithm_version = algorithm_version
 
-        _replace_scanner_outputs(session, sample, item, config_hash=config_hash)
+        pairs.append((sample, item))
+
+    # Allocate new IDs and satisfy foreign keys once, before writing evidence.
+    session.flush()
+    _clear_old_outputs(session, existing=existing, changed=changed, config_hash=config_hash)
+    _insert_scanner_outputs(session, pairs, config_hash=config_hash)
 
 
 def upsert_manifest_artifact(

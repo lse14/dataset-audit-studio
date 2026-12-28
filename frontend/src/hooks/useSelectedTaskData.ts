@@ -31,6 +31,7 @@ export function useSelectedTaskData({
   selectedTaskIdRef.current = selectedTaskId
 
   const loadTaskData = useCallback(async (taskId: string): Promise<number | null> => {
+    if (taskId !== selectedTaskIdRef.current) return null
     const requestId = ++requestIdRef.current
     try {
       const [eventList, task, taskOverview, runList, folderList] = await Promise.all([
@@ -51,7 +52,7 @@ export function useSelectedTaskData({
       setEvents(eventList.items)
       setComponentRuns(runList.items)
       setTaskDataTaskId(taskId)
-      return eventList.latest_sequence
+      return eventList.next_after
     } catch (reason) {
       if (requestId !== requestIdRef.current || taskId !== selectedTaskIdRef.current) return null
       notify(reason instanceof Error ? reason.message : '无法读取任务详情', 'error')

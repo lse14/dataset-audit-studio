@@ -22,7 +22,7 @@ const taskEventTypes = [
 
 export type TaskEventStreamHandlers = {
   onError: () => void
-  onEvent: () => void
+  onEvent: (event: Event) => void
   onOpen: () => void
 }
 

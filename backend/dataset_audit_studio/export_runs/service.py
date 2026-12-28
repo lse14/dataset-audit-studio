@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import JSON, func, select, type_coerce
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import with_expression
 
 from dataset_audit_studio.core.file_integrity import is_reparse
 from dataset_audit_studio.core.profile_contracts import DatasetProfile
@@ -33,8 +34,9 @@ class ExportRunService:
     Export rows. Execution is claimed by the shared worker slot separately.
     """
 
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, *, project_root: Path | None = None) -> None:
         self.database = database
+        self.project_root = project_root
 
     def create(
         self,
@@ -151,47 +153,12 @@ class ExportRunService:
         if not self._is_digest(preview_digest):
             raise ExportRunError("export_preview_required", "A current preview_digest is required")
         output_key = self._output_key(path)
-        planner = ExportRunPlanner(self.database)
-        with self.database.read_session() as session:
-            task, config = self._assert_create_ready(
-                session,
-                task_id,
-                path=path,
-                output_key=output_key,
-                expected_status=expected_status,
-                expected_version=expected_version,
-                complete_task=complete_task,
-            )
-            settings = self._copy_settings(
-                config.config_json,
-                minimum_folder_images=selection["minimum_folder_images"],
-                add_repeat_prefix=selection["add_repeat_prefix"],
-                sample_seen_mode=selection["sample_seen_mode"],
-                sample_seen_target=selection["sample_seen_target"],
-                image_format=normalized_image_format,
-                export_excluded=export_excluded,
-                minimum_resolution=minimum_resolution,
-                domain_minimum=domain,
-                exclude_exact_visual_duplicates=duplicate_filter,
-                style_outlier_mode=style_mode,
-                aesthetic_minimum=threshold,
-            )
-            pending = planner.plan_current(session, task, config, settings)
-        planned = planner.finalize_plan(pending)
-        if planned.preview_digest != preview_digest:
-            raise ExportRunError(
-                "export_preview_stale",
-                "Export preview is stale; refresh before creating the run",
-            )
-        if (
-            int(planned.summary.get("included_count", 0)) == 0
-            and int(planned.summary.get("excluded_image_count", 0)) == 0
-        ):
-            raise ExportRunError(
-                "export_empty_output", "Export preview contains no eligible samples"
-            )
-        try:
-            with self.database.write_session() as session:
+        planner = ExportRunPlanner(self.database, project_root=self.project_root)
+        # data_version is comparable only on the same SQLite connection.
+        # Keep a separate observer without a read transaction or a pinned WAL.
+        with self.database.engine.connect() as monitor:
+            initial = monitor.exec_driver_sql("PRAGMA data_version").scalar_one()
+            with self.database.read_session() as session:
                 task, config = self._assert_create_ready(
                     session,
                     task_id,
@@ -201,52 +168,98 @@ class ExportRunService:
                     expected_version=expected_version,
                     complete_task=complete_task,
                 )
-                confirmed = planner.plan_current(session, task, config, settings)
-                if planner.plan_fingerprint(confirmed) != planner.plan_fingerprint(pending):
-                    raise ExportRunError(
-                        "export_preview_stale",
-                        "Export preview is stale; refresh before creating the run",
-                    )
-                identity = (
-                    self._aesthetic_identity(config.config_json) if threshold is not None else None
-                )
-                run = ExportRun(
-                    task_id=task.id,
-                    task_config_revision=task.current_config_revision,
-                    config_hash=config.config_hash,
-                    selection_version=task.current_config_revision,
-                    output_root=str(path),
-                    output_key=output_key,
-                    minimum_resolution=minimum_resolution,
-                    resolutions_json=[minimum_resolution],
-                    aesthetic_minimum=threshold,
+                settings = self._copy_settings(
+                    config.config_json,
                     minimum_folder_images=selection["minimum_folder_images"],
                     add_repeat_prefix=selection["add_repeat_prefix"],
                     sample_seen_mode=selection["sample_seen_mode"],
                     sample_seen_target=selection["sample_seen_target"],
-                    preview_digest=preview_digest,
-                    settings_json=settings,
-                    aesthetic_identity_json=identity,
-                    input_digest=planned.plan.input_digest,
-                    input_snapshot_json=planned.input_snapshot,
+                    image_format=normalized_image_format,
+                    export_excluded=export_excluded,
+                    minimum_resolution=minimum_resolution,
+                    domain_minimum=domain,
+                    exclude_exact_visual_duplicates=duplicate_filter,
+                    style_outlier_mode=style_mode,
+                    aesthetic_minimum=threshold,
                 )
-                session.add(run)
-                if complete_task:
-                    task.status = TaskStatus.COMPLETED.value
-                    task.resume_state = None
-                    task.error_code = None
-                    task.error_message = None
-                    task.finished_at = utc_now()
-                    task.row_version += 1
-                session.flush()
-                return self._view(run)
-        except IntegrityError as error:
-            if "output_key" in str(error).lower():
+                pending = planner.plan_current(session, task, config, settings)
+            planned = planner.finalize_plan(pending)
+            if planned.preview_digest != preview_digest:
                 raise ExportRunError(
-                    "export_output_already_used",
-                    "Export output has already been used by an export run",
-                ) from error
-            raise
+                    "export_preview_stale",
+                    "Export preview is stale; refresh before creating the run",
+                )
+            if (
+                int(planned.summary.get("included_count", 0)) == 0
+                and int(planned.summary.get("excluded_image_count", 0)) == 0
+            ):
+                raise ExportRunError(
+                    "export_empty_output", "Export preview contains no eligible samples"
+                )
+            try:
+                with self.database.write_session() as session:
+                    task, config = self._assert_create_ready(
+                        session,
+                        task_id,
+                        path=path,
+                        output_key=output_key,
+                        expected_status=expected_status,
+                        expected_version=expected_version,
+                        complete_task=complete_task,
+                    )
+                    # BEGIN IMMEDIATE now excludes further writers. If anything
+                    # committed during planning, compare the DB inputs again.
+                    if monitor.exec_driver_sql("PRAGMA data_version").scalar_one() != initial:
+                        self._check_plan(planner, session, task, config, settings, pending)
+                    identity = (
+                        self._aesthetic_identity(config.config_json)
+                        if threshold is not None else None
+                    )
+                    run = ExportRun(
+                        task_id=task.id,
+                        task_config_revision=task.current_config_revision,
+                        config_hash=config.config_hash,
+                        selection_version=task.current_config_revision,
+                        output_root=str(path),
+                        output_key=output_key,
+                        minimum_resolution=minimum_resolution,
+                        resolutions_json=[minimum_resolution],
+                        aesthetic_minimum=threshold,
+                        minimum_folder_images=selection["minimum_folder_images"],
+                        add_repeat_prefix=selection["add_repeat_prefix"],
+                        sample_seen_mode=selection["sample_seen_mode"],
+                        sample_seen_target=selection["sample_seen_target"],
+                        preview_digest=preview_digest,
+                        settings_json=settings,
+                        aesthetic_identity_json=identity,
+                        input_digest=planned.plan.input_digest,
+                        input_snapshot_json=planned.input_snapshot,
+                    )
+                    session.add(run)
+                    if complete_task:
+                        task.status = TaskStatus.COMPLETED.value
+                        task.resume_state = None
+                        task.error_code = None
+                        task.error_message = None
+                        task.finished_at = utc_now()
+                        task.row_version += 1
+                    session.flush()
+                    return self._view(run)
+            except IntegrityError as error:
+                if "output_key" in str(error).lower():
+                    raise ExportRunError(
+                        "export_output_already_used",
+                        "Export output has already been used by an export run",
+                    ) from error
+                raise
+
+    @staticmethod
+    def _check_plan(planner, session, task, config, settings, pending) -> None:
+        confirmed = planner.plan_current(session, task, config, settings)
+        if planner.plan_fingerprint(confirmed) != planner.plan_fingerprint(pending):
+            raise ExportRunError(
+                "export_preview_stale", "Export preview is stale; refresh before creating the run"
+            )
 
     def preview(
         self,
@@ -303,7 +316,7 @@ class ExportRunService:
                 raise ExportRunError(
                     "export_output_not_empty", "Export output directory is not empty"
                 )
-        preview = ExportRunPlanner(self.database).preview(
+        preview = ExportRunPlanner(self.database, project_root=self.project_root).preview(
             task_id,
             minimum_resolution=minimum_resolution,
             domain_minimum=domain,
@@ -348,6 +361,18 @@ class ExportRunService:
             )
             runs = session.scalars(
                 select(ExportRun)
+                .options(
+                    with_expression(
+                        ExportRun.summary_json,
+                        type_coerce(
+                            func.json_remove(
+                                ExportRun.summary_json, "$.eligibility_evidence",
+                                "$.duplicate_groups", "$.folders",
+                            ),
+                            JSON,
+                        ),
+                    )
+                )
                 .where(ExportRun.task_id == task.id)
                 .order_by(ExportRun.created_at.desc(), ExportRun.id.desc())
                 .offset(offset)
@@ -660,6 +685,14 @@ class ExportRunService:
         if config is None:
             raise RuntimeError(f"Task {task.id} has no active config revision")
         return task, config
+
+    @staticmethod
+    def progress_summary(summary: dict) -> dict:
+        # Per-image data stays in the immutable snapshot and published manifest.
+        return {
+            key: value for key, value in summary.items()
+            if key not in {"eligibility_evidence", "duplicate_groups", "folders"}
+        }
 
     @staticmethod
     def _view(run: ExportRun) -> ExportRunView:

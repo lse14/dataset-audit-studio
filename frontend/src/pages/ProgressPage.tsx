@@ -110,14 +110,11 @@ export function ProgressPage({
             <button
               className="button primary"
               disabled={busy}
-              onClick={() => {
-                if (isCopyExportTask(task)) window.location.hash = 'exports'
-                else void control('review-gate/release', { expected_gate: task.status })
-              }}
+              onClick={() => { window.location.hash = 'exports' }}
               type="button"
             >
               <ShieldCheck size={16} />
-              完成复核
+              {isCopyExportTask(task) ? '完成复核' : '预览复写'}
             </button>
           ) : null}
           {!isTerminal(task.status) ? (
@@ -266,6 +263,7 @@ function eventLabel(value: string) {
     task_terminated: '任务已终止',
     task_failed: '任务失败',
     review_gate_released: '人工复核已完成',
+    rewrite_preview_confirmed: '已确认复写清单',
     stale_worker_recovered: '已恢复中断任务',
   }
   return labels[value] ?? value.replaceAll('_', ' ')

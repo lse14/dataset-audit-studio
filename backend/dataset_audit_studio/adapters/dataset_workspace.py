@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 from sqlalchemy import select
@@ -44,6 +45,7 @@ class DatasetWorkspaceRepository:
         task: TaskView,
         *,
         apply_manual_exclusions: bool = True,
+        progress: Callable[[], None] | None = None,
     ) -> DatasetWorkspace:
         try:
             require_builtin_profile(task.config)
@@ -68,10 +70,15 @@ class DatasetWorkspaceRepository:
                 ),
             )
             .order_by(Sample.relative_path, Sample.id)
-        ).all()
+            .execution_options(yield_per=500)
+        )
         source_root = Path(task.source_root).resolve(strict=True)
         samples: list[DatasetSample] = []
+        resolutions = self.configured_resolutions(task)
+        grouped: dict[int, list[str]] = defaultdict(list)
         for row in rows:
+            if progress:
+                progress()
             source_path = source_root.joinpath(*Path(row.relative_path).parts).resolve(strict=True)
             source_path.relative_to(source_root)
             if row.extracted_frame_path is None:
@@ -95,9 +102,6 @@ class DatasetWorkspaceRepository:
                     export_requires_render=row.export_requires_render,
                 )
             )
-        resolutions = self._configured_resolutions(task)
-        grouped: dict[int, list[str]] = defaultdict(list)
-        for row in rows:
             width = row.display_width or row.encoded_width
             height = row.display_height or row.encoded_height
             if not isinstance(width, int) or not isinstance(height, int):
@@ -113,7 +117,7 @@ class DatasetWorkspaceRepository:
         return DatasetWorkspace(samples=tuple(samples), datasets=datasets)
 
     @staticmethod
-    def _configured_resolutions(task: TaskView) -> tuple[int, ...]:
+    def configured_resolutions(task: TaskView) -> tuple[int, ...]:
         scan = task.config.get("scan")
         values = scan.get("resolutions") if isinstance(scan, dict) else None
         if not isinstance(values, list):
@@ -122,10 +126,12 @@ class DatasetWorkspaceRepository:
         selected = tuple(sorted({int(value) for value in values if value in supported}))
         return selected or (512, 768, 1024, 1216, 1536)
 
-    def load_curated(self, session: Session, task: TaskView) -> DatasetWorkspace:
+    def load_curated(
+        self, session: Session, task: TaskView, *, progress: Callable[[], None] | None = None
+    ) -> DatasetWorkspace:
         """Apply the curated/export overlay while preserving broad memberships."""
 
-        broad = self.load(session, task, apply_manual_exclusions=False)
+        broad = self.load(session, task, apply_manual_exclusions=False, progress=progress)
         broad_ids = tuple(
             dict.fromkeys(
                 sample_id for dataset in broad.datasets for sample_id in dataset.sample_ids
@@ -219,15 +225,17 @@ class DatasetWorkspaceRepository:
             }
 
         evidence_by_sample: dict[str, list[AestheticScoreRecord]] = {}
-        if broad_ids:
+        if broad_ids and minimum is not None:
+            selected = set(broad_ids)
             rows = session.scalars(
                 select(Evidence).where(
                     Evidence.task_id == task.id,
-                    Evidence.sample_id.in_(broad_ids),
                     Evidence.code == "aesthetic_score",
-                )
-            ).all()
+                ).execution_options(yield_per=500)
+            )
             for row in rows:
+                if row.sample_id not in selected:
+                    continue
                 metadata = row.metadata_json if isinstance(row.metadata_json, dict) else {}
                 value = row.value_json
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -248,13 +256,14 @@ class DatasetWorkspaceRepository:
                 select(ReviewDecision)
                 .where(
                     ReviewDecision.task_id == task.id,
-                    ReviewDecision.sample_id.in_(broad_ids),
+                    ReviewDecision.sample_id.is_not(None),
                     ReviewDecision.source == "human",
                     ReviewDecision.is_active.is_(True),
                     ReviewDecision.decision.in_(("approved_keep", "approved_exclude")),
                 )
                 .order_by(ReviewDecision.created_at.desc(), ReviewDecision.id.desc())
-            ).all()
+                .execution_options(yield_per=500)
+            )
             for row in active:
                 if row.sample_id is not None and row.sample_id not in human_decisions:
                     human_decisions[row.sample_id] = row.decision

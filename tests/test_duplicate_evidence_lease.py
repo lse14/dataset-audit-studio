@@ -183,6 +183,25 @@ def test_visual_matching_calls_heartbeat_and_preserves_groups():
     assert len(calls) == 19
 
 
+def test_repeated_visual_pairs_preserve_transitive_members_and_rank():
+    from dataset_audit_studio.clustering.dedupe import visual_duplicate_groups
+
+    # 0 -> 1 -> 3 is a chain, while an identical pHash with a distant
+    # colour belongs to a different group. Prefer the last repeated member.
+    groups = visual_duplicate_groups(
+        indices=tuple(range(8)),
+        phashes=("0", "1", "3", "0", "0", "0", None, "0"),
+        colorhashes=("0", "0", "0", "ff", "ff", "0", "0", None),
+        phash_max_distance=1,
+        colorhash_max_distance=1,
+        rank=lambda i: (-i,),
+    )
+    assert [(g.member_indices, g.representative_index) for g in groups] == [
+        ((0, 1, 2, 5), 5),
+        ((3, 4), 4),
+    ]
+
+
 def test_bulk_writes_renew_inside_transaction(database, tmp_path, monkeypatch):
     tasks, claimed, now = _claimed_metrics(database, tmp_path)
     monkeypatch.setattr(duplicate_evidence, "monotonic", lambda: now[0].timestamp())

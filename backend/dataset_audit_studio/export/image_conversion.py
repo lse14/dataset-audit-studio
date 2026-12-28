@@ -26,7 +26,7 @@ def output_suffix(image_format: ImageExportFormat) -> str:
     return _FORMAT_DETAILS[image_format][1]
 
 
-def encode_export_image(source: Path, image_format: ImageExportFormat) -> bytes:
+def encode_export_image(source: Path | BytesIO, image_format: ImageExportFormat) -> bytes:
     pillow_format, _ = _FORMAT_DETAILS[image_format]
     with Image.open(source) as source_image:
         image = ImageOps.exif_transpose(source_image)

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-import os
+import hashlib
 import threading
 from collections import OrderedDict
+from io import BytesIO
 from pathlib import Path
 
+from dataset_audit_studio.core.file_integrity import sha256_file
 from dataset_audit_studio.export.image_conversion import (
     ImageExportFormat,
     encode_export_image,
@@ -13,18 +15,11 @@ from dataset_audit_studio.export.image_conversion import (
 # Keep process-local encoded bytes bounded independently of dataset size.
 DEFAULT_TRANSCODE_CACHE_MAX_BYTES = 64 * 1024 * 1024
 
-TranscodeCacheKey = tuple[str, int, int, str]
+TranscodeCacheKey = tuple[Path, str, ImageExportFormat]
 
 
 def transcode_cache_key(source: Path, image_format: ImageExportFormat) -> TranscodeCacheKey:
-    resolved = source.resolve(strict=False)
-    stat = resolved.stat()
-    return (
-        os.path.normcase(str(resolved)),
-        int(stat.st_mtime_ns),
-        int(stat.st_size),
-        image_format,
-    )
+    return source, sha256_file(source), image_format
 
 
 class TranscodeCache:
@@ -60,12 +55,20 @@ class TranscodeCache:
                 _, evicted = self._entries.popitem(last=False)
                 self._nbytes -= len(evicted)
 
-    def encode(self, source: Path, image_format: ImageExportFormat) -> bytes:
-        key = transcode_cache_key(source, image_format)
+    def encode(
+        self, source: Path, image_format: ImageExportFormat, *, expected_sha256: str | None = None
+    ) -> bytes:
+        # Hash and encode the same bytes, including for extracted frames.
+        # Paths, lengths and modification times can survive a replacement.
+        content = source.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise ValueError("Image changed during conversion")
+        key = (source, digest, image_format)
         hit = self.get(key)
         if hit is not None:
             return hit
-        encoded = encode_export_image(source, image_format)
+        encoded = encode_export_image(BytesIO(content), image_format)
         self.put(key, encoded)
         return encoded
 
@@ -73,5 +76,7 @@ class TranscodeCache:
 _PROCESS_CACHE = TranscodeCache()
 
 
-def cached_encode_export_image(source: Path, image_format: ImageExportFormat) -> bytes:
-    return _PROCESS_CACHE.encode(source, image_format)
+def cached_encode_export_image(
+    source: Path, image_format: ImageExportFormat, *, expected_sha256: str | None = None
+) -> bytes:
+    return _PROCESS_CACHE.encode(source, image_format, expected_sha256=expected_sha256)

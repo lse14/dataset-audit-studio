@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import os
 import stat
-from pathlib import Path, PurePosixPath
+from collections.abc import Callable
+from pathlib import Path
 
 from dataset_audit_studio.runtime import PROJECT_ROOT
 from dataset_audit_studio.scanner.config import ScanConfig
@@ -25,15 +26,18 @@ def validate_builtin_profile_input_layout(
     config: ScanConfig,
     *,
     project_root: Path | None = None,
-) -> None:
-    """Validate a built-in profile source without changing discovery semantics."""
+    progress: Callable[[], None] | None = None,
+) -> DiscoveryResult:
+    """Validate layout and return the recursive discovery used for validation."""
     layout_config = config.model_copy(update={"recursive": True})
-    discovery = discover_media(source_root, layout_config, project_root=project_root)
+    discovery = discover_media(
+        source_root, layout_config, project_root=project_root, progress=progress
+    )
     root_media: list[str] = []
     one_level_media: list[str] = []
     nested_media: list[str] = []
     for item in discovery.items:
-        depth = len(PurePosixPath(item.relative_path).parts)
+        depth = 1 + item.relative_path.count("/")
         if depth == 1:
             root_media.append(item.relative_path)
         elif depth == 2:
@@ -43,7 +47,7 @@ def validate_builtin_profile_input_layout(
 
     if nested_media:
         example = min(nested_media, key=lambda value: (value.casefold(), value))
-        first_part = PurePosixPath(example).parts[0]
+        first_part = example.partition("/")[0]
         resolution_hint = (
             " Choose the specific resolution directory instead of its parent."
             if first_part.isdecimal()
@@ -66,6 +70,7 @@ def validate_builtin_profile_input_layout(
             "source_root and first-level directories; "
             f"root example: {root_example}; first-level example: {one_level_example}"
         )
+    return discovery
 
 
 def _is_reparse(stat_result: os.stat_result) -> bool:
@@ -81,16 +86,12 @@ def _kind(extension: str) -> str:
     return "image"
 
 
-def _stable_key(path: Path) -> tuple[str, str]:
-    value = path.as_posix()
-    return value.casefold(), value
-
-
 def discover_media(
     source_root: Path,
     config: ScanConfig,
     *,
     project_root: Path | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> DiscoveryResult:
     source_root = source_root.resolve(strict=True)
     project_root = (project_root or PROJECT_ROOT).resolve(strict=False)
@@ -99,7 +100,7 @@ def discover_media(
         (project_root / name).resolve(strict=False)
         for name in (".runtime", ".venv", ".setup", "models", "data", "output")
     }
-    media_paths: list[Path] = []
+    items: list[DiscoveredMedia] = []
     ignored_reparse = 0
     ignored_directories = 0
 
@@ -109,6 +110,8 @@ def discover_media(
         with os.scandir(directory) as entries:
             ordered = sorted(entries, key=lambda entry: (entry.name.casefold(), entry.name))
         for entry in ordered:
+            if progress:
+                progress()
             path = Path(entry.path)
             try:
                 entry_stat = entry.stat(follow_symlinks=False)
@@ -130,27 +133,22 @@ def discover_media(
             if not entry.is_file(follow_symlinks=False):
                 continue
             extension = path.suffix.casefold()
-            if extension in MEDIA_EXTENSIONS:
-                media_paths.append(path)
-
-    media_paths.sort(key=lambda path: _stable_key(path.relative_to(source_root)))
-
-    items: list[DiscoveredMedia] = []
-    for path in media_paths:
-        relative = path.relative_to(source_root)
-        item_stat = path.stat()
-        parts = relative.parts
-        artist_scope = parts[0] if len(parts) > 1 else "__root__"
-        items.append(
-            DiscoveredMedia(
-                absolute_path=path,
-                relative_path=relative.as_posix(),
-                source_size=item_stat.st_size,
-                source_mtime_ns=item_stat.st_mtime_ns,
-                media_kind_hint=_kind(path.suffix.casefold()),
-                artist_scope=artist_scope,
+            if extension not in MEDIA_EXTENSIONS:
+                continue
+            # DirEntry already provides the file metadata. Avoid another stat
+            # and preserve the same case-insensitive global ordering as before.
+            relative = path.relative_to(source_root)
+            items.append(
+                DiscoveredMedia(
+                    absolute_path=path,
+                    relative_path=relative.as_posix(),
+                    source_size=entry_stat.st_size,
+                    source_mtime_ns=entry_stat.st_mtime_ns,
+                    media_kind_hint=_kind(extension),
+                    artist_scope=relative.parts[0] if len(relative.parts) > 1 else "__root__",
+                )
             )
-        )
+    items.sort(key=lambda item: (item.relative_path.casefold(), item.relative_path))
 
     return DiscoveryResult(
         items=tuple(items),

@@ -15,6 +15,7 @@ from dataset_audit_studio.database.models import (
     Evidence,
     ExportRun,
     PhaseCheckpoint,
+    ReviewDecision,
     Task,
     TaskConfig,
     TaskEvent,
@@ -125,10 +126,14 @@ class TaskService:
 
     def get_task(self, task_id: str) -> TaskView:
         with self.database.read_session() as session:
-            task = self._require_task(session, task_id)
-            view = self._task_view(session, task)
-            require_builtin_profile(view.config)
-            return view
+            return self.get_task_in_session(session, task_id)
+
+    def get_task_in_session(self, session: Session, task_id: str) -> TaskView:
+        """Read the task inside an existing transaction, e.g. when applying decisions."""
+        task = self._require_task(session, task_id)
+        view = self._task_view(session, task)
+        require_builtin_profile(view.config)
+        return view
 
     def list_tasks(
         self, *, offset: int = 0, limit: int = 50, status: TaskStatus | None = None
@@ -952,6 +957,7 @@ class TaskService:
         *,
         expected_gate: TaskStatus | str,
         expected_version: int | None = None,
+        rewrite_digest: str | None = None,
     ) -> TaskView:
         gate = as_status(expected_gate)
         next_phase = next_gate_status(gate)
@@ -967,6 +973,14 @@ class TaskService:
                 raise InvalidTaskTransition(
                     f"Expected review gate {gate.value}, got {status.value}"
                 )
+            self.require_rewrite_confirmation(
+                session,
+                task_id,
+                preview_digest=rewrite_digest,
+                config_hash=self._current_config(session, task).config_hash,
+                config_revision=task.current_config_revision,
+                version=task.row_version,
+            )
             task.status = TaskStatus.QUEUED.value
             task.resume_state = next_phase.value
             self._bump(task)
@@ -976,10 +990,64 @@ class TaskService:
                 "review_gate_released",
                 status,
                 TaskStatus.QUEUED,
-                {"next_phase": next_phase.value},
+                {"next_phase": next_phase.value, "preview_digest": rewrite_digest},
             )
             session.flush()
             return self._task_view(session, task)
+
+    @staticmethod
+    def _rewrite_decision_digest(session: Session, task_id: str) -> str:
+        # Review decisions are independent of the task row version. Detect
+        # edits committed while release was re-reading files outside the lock.
+        digest = hashlib.sha256()
+        decisions = session.execute(
+            select(ReviewDecision.id, ReviewDecision.sample_id, ReviewDecision.decision)
+            .where(
+                ReviewDecision.task_id == task_id,
+                ReviewDecision.is_active.is_(True),
+                ReviewDecision.source == "human",
+            )
+            .order_by(ReviewDecision.id)
+            .execution_options(yield_per=500)
+        )
+        for row in decisions:
+            digest.update(json.dumps(tuple(row), separators=(",", ":")).encode())
+        return digest.hexdigest()
+
+    @staticmethod
+    def require_rewrite_confirmation(
+        session: Session,
+        task_id: str,
+        *,
+        preview_digest: str | None,
+        config_hash: str,
+        config_revision: int,
+        version: int | None = None,
+    ) -> None:
+        confirmation = session.scalar(
+            select(TaskEvent.payload_json)
+            .where(
+                TaskEvent.task_id == task_id,
+                TaskEvent.event_type == "rewrite_preview_confirmed",
+            )
+            .order_by(TaskEvent.sequence.desc())
+            .limit(1)
+        )
+        if (
+            not preview_digest
+            or not confirmation
+            or confirmation.get("preview_digest") != preview_digest
+            or confirmation.get("config_hash") != config_hash
+            or confirmation.get("config_revision") != config_revision
+            or (version is not None and confirmation.get("confirmed_version") != version)
+        ):
+            raise InvalidTaskTransition("Rewrite requires explicit preview confirmation")
+        if (
+            "decision_digest" in confirmation
+            and confirmation["decision_digest"]
+            != TaskService._rewrite_decision_digest(session, task_id)
+        ):
+            raise InvalidTaskTransition("审核决定已变更，原复写确认已失效")
 
     def confirm_rewrite_preview(
         self,
@@ -995,7 +1063,10 @@ class TaskService:
         with self.database.write_session() as session:
             task = self._require_task(session, task_id)
             self._require_version(task, expected_version)
-            require_builtin_profile(self._current_config(session, task).config_json)
+            config = self._current_config(session, task)
+            require_builtin_profile(config.config_json)
+            if self._is_copy_export_config(config.config_json):
+                raise InvalidTaskTransition("Rewrite preview requires rewrite mode")
             status = as_status(task.status)
             allowed = status is TaskStatus.EVIDENCE_REVIEW or (
                 status is TaskStatus.PAUSED
@@ -1014,8 +1085,10 @@ class TaskService:
                 status,
                 {
                     "preview_digest": preview_digest,
+                    "confirmed_version": task.row_version,
+                    "decision_digest": self._rewrite_decision_digest(session, task_id),
                     "config_revision": task.current_config_revision,
-                    "config_hash": self._current_config(session, task).config_hash,
+                    "config_hash": config.config_hash,
                 },
             )
             session.flush()
@@ -1045,6 +1118,7 @@ class TaskService:
         *,
         after: int = 0,
         limit: int = 200,
+        latest: bool = False,
     ) -> list[TaskEventView]:
         with self.database.read_session() as session:
             task = self._require_task(session, task_id)
@@ -1052,9 +1126,11 @@ class TaskService:
             events = session.scalars(
                 select(TaskEvent)
                 .where(TaskEvent.task_id == task_id, TaskEvent.sequence > after)
-                .order_by(TaskEvent.sequence)
+                .order_by(TaskEvent.sequence.desc() if latest else TaskEvent.sequence)
                 .limit(limit)
             ).all()
+            if latest:
+                events.reverse()
             return [self._event_view(event) for event in events]
 
     def latest_event_sequence(self, task_id: str) -> int:

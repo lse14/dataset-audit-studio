@@ -226,14 +226,10 @@ export function TasksPage({
                         className="icon-button"
                         disabled={busyTask === task.id}
                         onClick={() => {
-                          if (isCopyExportTask(task)) {
-                            onSelect(task.id)
-                            window.location.hash = 'exports'
-                          } else {
-                            void control(task, 'review-gate/release', { expected_gate: task.status })
-                          }
+                          onSelect(task.id)
+                          window.location.hash = 'exports'
                         }}
-                        title="完成复核并继续"
+                        title={isCopyExportTask(task) ? '完成复核并继续' : '预览复写'}
                         type="button"
                       >
                         <ShieldAlert size={17} />

@@ -4,8 +4,10 @@ import hashlib
 import json
 import shutil
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 
 from dataset_audit_studio.components.dataset_export.contracts import ExportPlan, PlannedFile
 from dataset_audit_studio.core.file_integrity import is_reparse
@@ -52,16 +54,38 @@ class ExportRunExecutor:
         self._heartbeat_seconds = max(0.0, heartbeat_seconds)
 
     def run(self, token: ExportRunToken) -> ExportRunView:
+        # Large trees can spend several lease periods enumerating directories
+        # or hashing a single file. Renew while there is actual progress.
+        deadline = utc_now()
+        renewal_lock = Lock()
+
+        def renew() -> None:
+            nonlocal deadline
+            if utc_now() < deadline:
+                return
+            with renewal_lock:
+                now = utc_now()
+                if now < deadline:
+                    return
+                with self.database.write_session() as session:
+                    run = self._require_lease(session, token)
+                    self._heartbeat(session, token, run)
+                deadline = now + timedelta(seconds=_LEASE_SECONDS // 5)
+
+        with self.tree_publisher.report_progress(renew):
+            return self._run(token, renew)
+
+    def _run(self, token: ExportRunToken, renew: Callable[[], None]) -> ExportRunView:
         stage = "planning"
         try:
+            renew()
             run_snapshot = ExportRunService(self.database).get(token.export_run_id)
             output_root = self._output_root(run_snapshot)
             if output_root.exists() and any(output_root.iterdir()):
-                stage = "published_tree_verification"
                 stage = "published_tree_completion"
                 return self._recover_published_tree(token, run_snapshot, output_root)
 
-            planned = self.planner.build(token.export_run_id)
+            planned = self.planner.build(token.export_run_id, progress=renew)
             full_plan, manifest_sha256 = self._plan_with_manifest(run_snapshot, planned)
             run = self._prepare(token, planned, full_plan, manifest_sha256)
             output_root = self._output_root(run)
@@ -89,9 +113,9 @@ class ExportRunExecutor:
             persisted = next_file
             last_heartbeat = time.monotonic()
             total_files = len(full_plan.files)
-            for index in range(next_file, total_files):
-                self.tree_publisher.write_file(staging_root, full_plan.files[index])
-                done = index + 1
+
+            def checkpoint(done: int) -> None:
+                nonlocal persisted, last_heartbeat
                 if (
                     done == total_files
                     or done - persisted >= self._heartbeat_file_interval
@@ -101,12 +125,15 @@ class ExportRunExecutor:
                     persisted = done
                     last_heartbeat = time.monotonic()
 
+            self.tree_publisher.write_files(staging_root, full_plan, next_file, checkpoint)
             stage = "staging_verification"
             self._set_status(token, ExportRunStatus.VERIFYING.value, full_plan)
             self.tree_publisher.verify_tree(staging_root, full_plan)
             stage = "publishing"
-            self._set_status(token, ExportRunStatus.PUBLISHING.value, full_plan)
             self.tree_publisher.assert_staging_ready(output_root, staging_root)
+            # Recheck ownership after the last potentially blocking filesystem
+            # probe, immediately before the atomic staging-directory rename.
+            self._set_status(token, ExportRunStatus.PUBLISHING.value, full_plan)
             self.tree_publisher.publish_tree(staging_root, output_root)
             self.tree_publisher.verify_tree(output_root, full_plan)
             stage = "completion"
@@ -152,9 +179,9 @@ class ExportRunExecutor:
             run.checkpoint_json = checkpoint
             run.status = ExportRunStatus.PLANNING.value
             run.progress_total = len(full_plan.files)
-            run.bytes_total = sum(file.size_bytes for file in full_plan.files)
+            run.bytes_total = full_plan.byte_offsets[-1]
             run.file_count = 0
-            run.summary_json = planned.summary
+            run.summary_json = ExportRunService.progress_summary(planned.summary)
             self._heartbeat(session, token, run)
             session.flush()
             return ExportRunService._view(run)
@@ -223,10 +250,10 @@ class ExportRunExecutor:
                 "next_file": next_file,
             }
             run.progress_current = next_file
-            run.bytes_current = sum(file.size_bytes for file in plan.files[:next_file])
+            run.bytes_current = plan.byte_offsets[next_file]
             run.file_count = next_file
             run.progress_total = len(plan.files)
-            run.bytes_total = sum(file.size_bytes for file in plan.files)
+            run.bytes_total = plan.byte_offsets[-1]
             self._heartbeat(session, token, run)
 
     def _set_status(self, token: ExportRunToken, status: str, plan: ExportPlan) -> None:
@@ -235,7 +262,7 @@ class ExportRunExecutor:
             run.status = status
             run.progress_current = len(plan.files)
             run.progress_total = len(plan.files)
-            run.bytes_current = sum(file.size_bytes for file in plan.files)
+            run.bytes_current = plan.byte_offsets[-1]
             run.bytes_total = run.bytes_current
             run.file_count = len(plan.files)
             self._heartbeat(session, token, run)
@@ -259,12 +286,12 @@ class ExportRunExecutor:
             run.status = ExportRunStatus.COMPLETED.value
             run.progress_current = len(plan.files)
             run.progress_total = len(plan.files)
-            run.bytes_current = sum(file.size_bytes for file in plan.files)
+            run.bytes_current = plan.byte_offsets[-1]
             run.bytes_total = run.bytes_current
             run.file_count = len(plan.files)
             run.manifest_path = str(manifest_path)
             run.manifest_sha256 = manifest_sha256
-            run.summary_json = planned.summary
+            run.summary_json = ExportRunService.progress_summary(planned.summary)
             run.error_code = None
             run.error_message = None
             run.completed_at = utc_now()
@@ -284,6 +311,7 @@ class ExportRunExecutor:
                 or lease.export_run_id != token.export_run_id
                 or lease.owner != token.owner
                 or lease.execution_epoch != token.execution_epoch
+                or run.execution_epoch != token.execution_epoch
             ):
                 raise ExportRunError("export_internal_error", message)
             if _aware(lease.expires_at) <= _aware(utc_now()):

@@ -49,7 +49,7 @@ export function getTask(taskId: string): Promise<Task> {
 }
 
 export function listTaskEvents(taskId: string): Promise<TaskEventList> {
-  return request<TaskEventList>(`/api/tasks/${taskId}/events?limit=200`)
+  return request<TaskEventList>(`/api/tasks/${taskId}/events?limit=200&latest=true`)
 }
 
 export function createTask(input: TaskCreateInput): Promise<Task> {

@@ -114,6 +114,8 @@ async function installApiMock(page: Page, { keepAnnotations = true }: { keepAnno
     }
     if (suffix === 'review-gate/release' && request.method() === 'POST') {
       creates.push({ route: 'first', payload: request.postDataJSON() })
+      current.status = 'completed'
+      current.row_version += 1
       const payload = request.postDataJSON() as { export_excluded?: boolean, image_format?: string, output_root: string }
       const created = run('run-first', current.id, payload.output_root)
       created.settings = { export_excluded: payload.export_excluded ?? false, image_format: payload.image_format ?? 'original', keep_annotation_files: keepAnnotations }
@@ -122,7 +124,7 @@ async function installApiMock(page: Page, { keepAnnotations = true }: { keepAnno
     }
     return route.fulfill({ status: 404, body: 'not found' })
   })
-  return { creates, previews, runs, failNextPreview: () => { failNextPreview = true } }
+  return { tasks, creates, previews, runs, failNextPreview: () => { failNextPreview = true } }
 }
 
 test('first copy export previews folders and releases the matching digest payload', async ({ page }) => {
@@ -147,6 +149,103 @@ test('first copy export previews folders and releases the matching digest payloa
   expect(api.creates[0]).toMatchObject({ route: 'first', payload: { expected_gate: 'evidence_review', export_excluded: true, output_root: 'E:/first-new', image_format: 'webp', preview_digest: digest } })
   await expect(page.locator('.repeat-export-run').getByText('WebP', { exact: true })).toBeVisible()
   await expect(page.locator('.repeat-export-run').getByText('已启用，原格式平铺到 _excluded，附带同名标注', { exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '创建重复导出' })).toBeVisible()
+  await page.getByRole('button', { name: '进度', exact: true }).click()
+  await page.getByRole('button', { name: '导出', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '创建重复导出' })).toBeVisible()
+})
+
+test('rewrite lists the affected paths and requires explicit confirmation before release', async ({ page }) => {
+  await page.addInitScript(() => window.localStorage.setItem('dataset-audit-selected-task-v2', 'task-first'))
+  const api = await installApiMock(page)
+  const current = api.tasks[0]
+  current.config.components['export.dataset'].config.mode = 'rewrite'
+  const actions: unknown[] = []
+  await page.route('**/api/tasks/task-first/rewrite-preview', (route) => {
+    actions.push('preview')
+    return route.fulfill({ json: {
+      config_hash: digest, config_revision: 1, preview_digest: digest, curated_sample_count: 3,
+      rewrite_file_count: 2, relative_paths: ['manifest.png', 'manifest.json'],
+    } })
+  })
+  await page.route('**/api/tasks/task-first/rewrite-preview/confirm', (route) => {
+    actions.push(route.request().postDataJSON())
+    current.row_version += 1
+    return route.fulfill({ json: current })
+  })
+  await page.route('**/api/tasks/task-first/review-gate/release', (route) => {
+    actions.push(route.request().postDataJSON())
+    current.status = 'queued'
+    return route.fulfill({ json: current })
+  })
+  await page.goto('/#progress')
+  await page.getByRole('button', { name: '稍后处理' }).click()
+  await page.getByRole('button', { name: '预览复写', exact: true }).click()
+  await page.getByRole('button', { name: '预览复写清单' }).click()
+  await expect(page.getByText('manifest.json', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '确认复写清单' }).click()
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  expect(actions).toEqual(['preview'])
+  await page.getByRole('button', { name: '确认复写清单' }).click()
+  await page.getByRole('button', { name: '备份并执行复写' }).click()
+  await expect.poll(() => actions).toEqual([
+    'preview',
+    { expected_version: 2, preview_digest: digest },
+    { expected_version: 3, expected_gate: 'evidence_review' },
+  ])
+  await expect(page.getByRole('button', { name: '预览复写清单' })).toHaveCount(0)
+})
+
+test('a stale rewrite keeps the error visible and requires a new preview', async ({ page }) => {
+  await page.addInitScript(() => window.localStorage.setItem('dataset-audit-selected-task-v2', 'task-first'))
+  const api = await installApiMock(page)
+  const current = api.tasks[0]
+  current.config.components['export.dataset'].config.mode = 'rewrite'
+  await page.route('**/api/tasks/task-first/rewrite-preview', (route) => route.fulfill({ json: {
+    config_hash: digest, config_revision: 1, preview_digest: digest, curated_sample_count: 1,
+    rewrite_file_count: 1, relative_paths: ['one.png'],
+  } }))
+  await page.route('**/api/tasks/task-first/rewrite-preview/confirm', (route) => {
+    current.row_version += 1
+    return route.fulfill({ json: current })
+  })
+  await page.route('**/api/tasks/task-first/review-gate/release', (route) =>
+    route.fulfill({ status: 409, json: { detail: '审核决定已变更' } }))
+  await page.goto('/#exports')
+  await page.getByRole('button', { name: '稍后处理' }).click()
+  await page.getByRole('button', { name: '预览复写清单' }).click()
+  await page.getByRole('button', { name: '确认复写清单' }).click()
+  await page.getByRole('button', { name: '备份并执行复写' }).click()
+  await expect(page.getByText(/审核决定已变更.*重新预览/)).toBeVisible()
+  await expect(page.getByRole('button', { name: '确认复写清单' })).toHaveCount(0)
+  await page.getByRole('button', { name: '预览复写清单' }).click()
+  await expect(page.getByRole('button', { name: '确认复写清单' })).toBeEnabled()
+  await expect(page.getByText(/审核决定已变更/)).toHaveCount(0)
+})
+
+test('export history waits for each slow response and shows completion', async ({ page }) => {
+  await page.addInitScript(() => window.localStorage.setItem('dataset-audit-selected-task-v2', 'task-complete'))
+  await installApiMock(page)
+  let calls = 0
+  let inFlight = 0
+  let peak = 0
+  await page.route('**/api/tasks/task-complete/export-runs?*', async (route) => {
+    calls += 1
+    const status = calls === 1 ? 'queued' : 'completed'
+    inFlight += 1
+    peak = Math.max(peak, inFlight)
+    if (calls > 1) await new Promise((resolve) => setTimeout(resolve, 2600))
+    inFlight -= 1
+    await route.fulfill({ json: {
+      items: [run('delayed', 'task-complete', 'E:/delayed', status)], total: 1, offset: 0, limit: 50,
+    } })
+  })
+  await page.goto('/#exports')
+  const label = page.locator('.repeat-export-run header')
+  await expect(label).toContainText('排队中')
+  await expect(label).toContainText('已完成', { timeout: 10000 })
+  expect(peak).toBe(1)
+  expect(calls).toBe(2)
 })
 
 test('first copy export optionally previews and exports excluded images', async ({ page }) => {

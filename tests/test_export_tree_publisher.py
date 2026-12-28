@@ -76,3 +76,50 @@ def test_export_tree_publisher_stages_verifies_and_atomically_publishes(
 
     assert manifest.read_bytes() == manifest_bytes
     assert not manifest.with_name(f"{manifest.name}.part").exists()
+
+
+def test_parallel_export_resumes_at_the_first_gap_and_checks_all_hashes(tmp_path, monkeypatch):
+    from threading import Event
+
+    from dataset_audit_studio.export import tree_publisher
+
+    monkeypatch.setattr(tree_publisher, "_PARALLEL_FILES", 2)
+    data = b"content"
+    digest = hashlib.sha256(data).hexdigest()
+    source = tmp_path / "source.bin"
+    source.write_bytes(data)
+    files = tuple(
+        PlannedFile(f"nested/folder/{i}.bin", digest, len(data), "image", source_path=source)
+        for i in range(8)
+    )
+    manifest = PlannedFile("export.json", digest, len(data), "manifest", content=data)
+    plan = ExportPlan(files=(*files, manifest), datasets=(), input_digest="ordered")
+    staging = tmp_path / "stage"
+    staging.mkdir()
+    later_file_done = Event()
+
+    class InterruptedPublisher(tree_publisher.ExportTreePublisher):
+        def write_file(self, root, file):
+            if file == files[1]:
+                assert later_file_done.wait(timeout=10)
+                raise OSError("simulated interruption")
+            super().write_file(root, file)
+            if file == files[2]:
+                later_file_done.set()
+
+    cursors = []
+    with pytest.raises(OSError, match="simulated interruption"):
+        InterruptedPublisher().write_files(staging, plan, 0, cursors.append)
+    assert cursors == [1]
+    assert not (staging / files[1].destination_relative).exists()
+    assert (staging / files[2].destination_relative).read_bytes() == data
+    assert not (staging / manifest.destination_relative).exists()
+
+    publisher = tree_publisher.ExportTreePublisher()
+    publisher.write_files(staging, plan, cursors[-1], cursors.append)
+    assert cursors == list(range(1, len(plan.files) + 1))
+    assert plan.byte_offsets == tuple(i * len(data) for i in range(len(plan.files) + 1))
+    publisher.verify_tree(staging, plan)
+    (staging / files[2].destination_relative).write_bytes(b"corrupt")
+    with pytest.raises(RuntimeError, match="verification failed"):
+        publisher.verify_tree(staging, plan)

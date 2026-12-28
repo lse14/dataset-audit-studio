@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 from dataset_audit_studio.app.component_task_config import ComponentTaskConfigMaterializer
@@ -13,9 +14,12 @@ from dataset_audit_studio.database.models import (
 )
 from dataset_audit_studio.jobs.service import TaskService
 from dataset_audit_studio.main import create_app
+from dataset_audit_studio.reviews.service import ReviewService
+from dataset_audit_studio.reviews.types import CuratedReviewSelection
 from dataset_audit_studio.scoring.assets import EVIDENCE_SOURCES, PREPROCESSING_VERSIONS
 from dataset_audit_studio.scoring.config import ScoringConfig
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 
 
 def _seed_aesthetic_audit_task(database, task_service: TaskService, tmp_path: Path):
@@ -91,9 +95,7 @@ def _seed_aesthetic_audit_task(database, task_service: TaskService, tmp_path: Pa
             if identity_override:
                 provenance.update(identity_override)
             numeric = (
-                value
-                if isinstance(value, (int, float)) and not isinstance(value, bool)
-                else None
+                value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
             )
             session.add(
                 Evidence(
@@ -139,6 +141,62 @@ def _seed_aesthetic_audit_task(database, task_service: TaskService, tmp_path: Pa
             )
         )
     return task_service.get_task(task.id), sample_ids
+
+
+def test_aesthetic_queries_and_bulk_actions_do_not_bind_every_sample(
+    database, task_service, tmp_path
+):
+    task, existing = _seed_aesthetic_audit_task(database, task_service, tmp_path)
+    # Keep the test small while exercising the production SQLite parameter limit.
+    with database.write_session() as session:
+        samples = [
+            Sample(
+                task_id=task.id,
+                relative_path=f"extra/{i:04}.png",
+                artist_scope="extra",
+                media_kind="image",
+                source_size=1,
+                source_mtime_ns=1,
+                source_sha256=f"{i:064x}",
+                scan_state="valid",
+                display_width=2048,
+                display_height=2048,
+                scan_algorithm_version="test",
+            )
+            for i in range(800)
+        ]
+        session.add_all(samples)
+    ids = tuple(sample.id for sample in samples)
+
+    @event.listens_for(database.engine, "connect")
+    def constrain_parameters(connection, _):
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
+
+    service = ReviewService(database)
+    page = service.list_aesthetic_audit(task.id, offset=799, limit=1)
+    assert page.total == len(samples) + len(existing)
+    assert page.invalid_counts["missing"] == 801
+    assert len(page.items) == 1
+    result = service.decide_curated_candidates(
+        task.id,
+        selection=CuratedReviewSelection(evidence_type="aesthetic", sample_ids=ids),
+        decision=ReviewState.APPROVED_KEEP,
+    )
+    assert result.selected == result.changed == 800
+    after = service.list_curated_candidates(
+        task.id,
+        evidence_type="aesthetic",
+        folder="extra",
+        decision=ReviewState.APPROVED_KEEP,
+        offset=799,
+        limit=1,
+    )
+    assert after.approved_keep == after.total == 800
+    assert after.items[0].sample_id == ids[-1]
+    empty = service.list_curated_candidates(
+        task.id, evidence_type="aesthetic", sample_ids=ids, decision=ReviewState.PENDING_REVIEW
+    )
+    assert not empty.items and empty.total == 0 and empty.approved_keep == 800
 
 
 def test_aesthetic_audit_is_full_read_model_with_bins_invalid_counts_and_overlay(

@@ -125,9 +125,12 @@ def test_scanner_persists_media_metrics_and_keeps_source_read_only(
         assert valid.artist_scope == "artist"
         assert valid.phash is not None and len(valid.phash) == 36
         assert valid.colorhash is not None
-        assert session.scalar(
-            select(func.count()).select_from(Evidence).where(Evidence.sample_id == valid.id)
-        ) >= 14
+        assert (
+            session.scalar(
+                select(func.count()).select_from(Evidence).where(Evidence.sample_id == valid.id)
+            )
+            >= 14
+        )
         assessments = session.scalars(
             select(ResolutionAssessment)
             .where(ResolutionAssessment.sample_id == valid.id)
@@ -374,14 +377,20 @@ def test_forced_termination_discards_uncommitted_scan_batch(
     summary = scanner.run_scanning(claimed.token)
     assert summary.final_status == TaskStatus.TERMINATED.value
     with database.read_session() as session:
-        assert session.scalar(
-            select(func.count()).select_from(Sample).where(Sample.task_id == queued.id)
-        ) == 0
-        assert session.scalar(
-            select(func.count())
-            .select_from(PhaseCheckpoint)
-            .where(PhaseCheckpoint.task_id == queued.id)
-        ) == 0
+        assert (
+            session.scalar(
+                select(func.count()).select_from(Sample).where(Sample.task_id == queued.id)
+            )
+            == 0
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(PhaseCheckpoint)
+                .where(PhaseCheckpoint.task_id == queued.id)
+            )
+            == 0
+        )
 
 
 def _scanned(
@@ -593,9 +602,7 @@ def test_rescan_replaces_all_historical_technical_metric_evidence(
     ]
 
 
-def test_cpu_metric_finalizer_honors_pause_race(
-    task_service: TaskService, monkeypatch
-) -> None:
+def test_cpu_metric_finalizer_honors_pause_race(task_service: TaskService, monkeypatch) -> None:
     task = task_service.create_task(
         name="cpu race",
         source_root="E:\\source",
@@ -620,3 +627,37 @@ def test_cpu_metric_finalizer_honors_pause_race(
     assert status == TaskStatus.PAUSED.value
     paused = task_service.get_task(task.id)
     assert paused.resume_state == TaskStatus.CPU_METRICS.value
+
+
+def test_batch_rescan_reuses_moved_duplicates_once_and_reserves_active_paths(
+    database, task_service, tmp_path
+):
+    task = task_service.create_task(
+        name="identical inputs", source_root=str(tmp_path), output_root=None, config=_scan_config()
+    )
+    digest = "a" * 64
+
+    def upsert(paths):
+        with database.write_session() as session:
+            prepare_scan(session, task.id)
+            upsert_scanned_batch(
+                session,
+                task_id=task.id,
+                config_hash=task.config_hash,
+                active_paths=set(paths),
+                items=tuple(_scanned(path, digest, "b" * 64) for path in paths),
+                algorithm_version=SCAN_ALGORITHM_VERSION,
+            )
+            return dict(
+                session.execute(
+                    select(Sample.relative_path, Sample.id).where(Sample.task_id == task.id)
+                ).all()
+            )
+
+    initial = upsert(["a.png", "b.png", "c.png"])
+    current = upsert(["new-a.png", "new-c.png", "b.png", "extra.png"])
+    assert current["new-a.png"] == initial["a.png"]
+    assert current["new-c.png"] == initial["c.png"]
+    assert current["b.png"] == initial["b.png"]
+    assert current["extra.png"] not in initial.values()
+    assert len(current) == 4

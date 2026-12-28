@@ -127,6 +127,12 @@ def _require_profile_task(task):
     return task
 
 
+def _export_runs(request: Request) -> ExportRunService:
+    return ExportRunService(
+        request.app.state.database, project_root=Path(request.app.state.project_root)
+    )
+
+
 def _wake_worker(request: Request) -> None:
     worker = getattr(request.app.state, "worker", None)
     if worker is not None:
@@ -346,7 +352,7 @@ def create_export_run(
     request: Request,
 ) -> ExportRunResponse | JSONResponse:
     try:
-        run = ExportRunService(request.app.state.database).create(
+        run = _export_runs(request).create(
             task_id,
             output_root=payload.output_root,
             minimum_resolution=payload.minimum_resolution,
@@ -388,7 +394,7 @@ def preview_export_run(
     request: Request,
 ) -> ExportRunPreviewResponse | JSONResponse:
     try:
-        preview = ExportRunService(request.app.state.database).preview(
+        preview = _export_runs(request).preview(
             task_id,
             output_root=payload.output_root,
             minimum_resolution=payload.minimum_resolution,
@@ -426,7 +432,7 @@ def list_export_runs(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> ExportRunListResponse | JSONResponse:
     try:
-        runs, total = ExportRunService(request.app.state.database).list_for_task(
+        runs, total = _export_runs(request).list_for_task(
             task_id, offset=offset, limit=limit
         )
     except ExportRunError as error:
@@ -535,7 +541,7 @@ def release_review_gate(
         if payload.expected_gate != TaskStatus.EVIDENCE_REVIEW.value:
             raise HTTPException(status_code=409, detail="Expected review gate evidence_review")
         try:
-            run = ExportRunService(request.app.state.database).complete_first_copy_export(
+            run = _export_runs(request).complete_first_copy_export(
                 task_id,
                 output_root=payload.output_root,
                 minimum_resolution=payload.minimum_resolution,
@@ -568,19 +574,34 @@ def release_review_gate(
             return _export_run_error_response(error)
         _wake_worker(request)
         return ExportRunResponse.from_view(run)
-    return _task_response(
-        _service(request).release_review_gate(
-            task_id,
-            expected_gate=payload.expected_gate,
-            expected_version=payload.expected_version,
-        )
+    # Files can change after confirmation. Recompute outside the write lock,
+    # then compare against the exact confirmed task version in the transaction.
+    preview = _rewrite_preview(task, request)
+    released = _service(request).release_review_gate(
+        task_id,
+        expected_gate=payload.expected_gate,
+        expected_version=(
+            task.row_version if payload.expected_version is None else payload.expected_version
+        ),
+        rewrite_digest=str(preview["preview_digest"]),
     )
+    _wake_worker(request)
+    return _task_response(released)
 
 
 @router.post("/{task_id}/rewrite-preview")
 def preview_rewrite(task_id: str, request: Request) -> dict[str, object]:
-    service = _service(request)
-    task = service.get_task(task_id)
+    return _rewrite_preview(_service(request).get_task(task_id), request)
+
+
+def _rewrite_preview(task, request: Request) -> dict[str, object]:
+    try:
+        return _build_rewrite_preview(task, request)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+def _build_rewrite_preview(task, request: Request) -> dict[str, object]:
     export_config = ExportConfig.from_task_config(task.config)
     if export_config.mode != "rewrite":
         raise HTTPException(status_code=422, detail="Rewrite preview requires rewrite mode")
@@ -639,9 +660,11 @@ def restore_rewrite_backup(
     task = _service(request).get_task(task_id)
     if payload.expected_version is not None and payload.expected_version != task.row_version:
         raise HTTPException(status_code=409, detail="Task version changed before restore")
+    if task.status not in {"completed", "failed", "terminated", "paused"}:
+        raise HTTPException(status_code=409, detail="Stop the task before restoring a backup")
     try:
         return restore_latest_backup(Path(task.source_root), task.id)
-    except (FileNotFoundError, FileExistsError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
@@ -672,9 +695,10 @@ def list_task_events(
     request: Request,
     after: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+    latest: bool = False,
 ) -> TaskEventListResponse:
     service = _service(request)
-    events = service.list_events(task_id, after=after, limit=limit)
+    events = service.list_events(task_id, after=after, limit=limit, latest=latest)
     return TaskEventListResponse(
         items=[TaskEventResponse.from_view(event) for event in events],
         next_after=events[-1].sequence if events else after,

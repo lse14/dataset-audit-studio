@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import timedelta
 from pathlib import Path
 
 from dataset_audit_studio.components.dataset_export.config import DatasetExportConfig
@@ -67,12 +68,9 @@ class DatasetExporter:
         config = DatasetExportConfig.from_task_config(task.config)
         if config.mode != "rewrite":
             raise InvalidTaskTransition("copy export must use ExportRunService")
-        with self.tasks.database.read_session() as session:
-            workspace = self.repository.load_input(session, task)
         return self._run_rewrite(
             token,
             task,
-            workspace,
             config,
             finalize_phase=finalize_phase,
         )
@@ -81,12 +79,23 @@ class DatasetExporter:
         self,
         token: WorkerToken,
         task,
-        workspace,
         config: DatasetExportConfig,
         *,
         finalize_phase: bool,
     ) -> ExportSummary:
         source_root = Path(task.source_root).resolve(strict=True)
+        next_renewal = self.tasks.clock()
+
+        def renew() -> None:
+            nonlocal next_renewal
+            now = self.tasks.clock()
+            if now >= next_renewal:
+                self.tasks.heartbeat(token, lease_seconds=300)
+                next_renewal = now + timedelta(seconds=30)
+
+        renew()
+        with self.tasks.database.read_session() as session:
+            workspace = self.repository.load_input(session, task, progress=renew)
         retained = {sample.sample_id for sample in workspace.samples}
         with self.tasks.database.read_session() as session:
             paths = self.repository.rewrite_paths(
@@ -94,8 +103,10 @@ class DatasetExporter:
                 task,
                 retained,
                 keep_annotation=config.keep_annotation_files,
+                progress=renew,
             )
         input_digest = workspace_digest(workspace)
+        hashes: dict[Path, str] = {}
         expected_digest = rewrite_preview_digest(
             task_id=task.id,
             config_hash=task.config_hash,
@@ -103,23 +114,27 @@ class DatasetExporter:
             curated_sample_ids=tuple(sample.sample_id for sample in workspace.samples),
             paths=paths,
             source_root=source_root,
+            verified_hashes=hashes,
+            progress=renew,
         )
         if config.backup_enabled is not True:
             raise ValueError("backup_enabled must be true for rewrite")
-        confirmed = any(
-            event.event_type == "rewrite_preview_confirmed"
-            and event.payload.get("preview_digest") == expected_digest
-            and event.payload.get("config_revision") == task.current_config_revision
-            and event.payload.get("config_hash") == task.config_hash
-            for event in self.tasks.list_events(task.id)
-        )
-        if not confirmed:
-            raise ValueError("Rewrite requires explicit preview confirmation")
+        with self.tasks.database.read_session() as session:
+            self.tasks.require_rewrite_confirmation(
+                session,
+                task.id,
+                preview_digest=expected_digest,
+                config_revision=task.current_config_revision,
+                config_hash=task.config_hash,
+            )
+        self.tasks.heartbeat(token, lease_seconds=300)
         result = execute_rewrite(
             source_root,
             task.id,
             paths,
             backup_enabled=config.backup_enabled,
+            verified_hashes=hashes,
+            progress=renew,
         )
         cursor = {
             "modular_exporting": True,

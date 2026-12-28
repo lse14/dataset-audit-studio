@@ -59,7 +59,7 @@ test('task client reads use the exact list, task, and ordinary event URLs', asyn
     assert.deepEqual(calls.map(({ path }) => path), [
       '/api/tasks?limit=200',
       '/api/tasks/task-1',
-      '/api/tasks/task-1/events?limit=200',
+      '/api/tasks/task-1/events?limit=200&latest=true',
     ])
     assert.deepEqual(calls.map(({ options }) => options.method), [undefined, undefined, undefined])
   } finally {
@@ -284,6 +284,9 @@ test('App delegates bootstrap and selected-task ownership while retaining worksp
   assert.doesNotMatch(progressPage, /from '\.\.\/api'/)
   assert.doesNotMatch(progressPage, /\/api\/tasks\/\$\{task\.id\}\/\$\{action\}/)
   assert.match(progressPage, /controlTask\(task\.id, action, task\.row_version, extra\)/)
-  assert.match(progressPage, /review-gate\/release/)
+  for (const page of [tasksPage, progressPage]) {
+    assert.doesNotMatch(page, /review-gate\/release/)
+    assert.match(page, /window\.location\.hash = 'exports'/)
+  }
   assert.match(progressPage, /force: false, reason: 'WebUI request'/)
 })

@@ -1401,6 +1401,14 @@
       "version": "3.30.3"
     },
     {
+      "license": "OSI Approved :: Apache Software License",
+      "name": "flatbuffers",
+      "notice_files": [],
+      "scope": "transitive",
+      "source": "https://github.com/google/flatbuffers",
+      "version": "25.12.19"
+    },
+    {
       "license": "BSD-3-Clause",
       "name": "fsspec",
       "notice_files": [
@@ -1801,6 +1809,20 @@
     },
     {
       "license": "OSI Approved :: MIT License",
+      "name": "onnxruntime",
+      "notice_files": [
+        {
+          "path": ".venv/Lib/site-packages/onnxruntime/LICENSE",
+          "sha256": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674",
+          "size": 1094
+        }
+      ],
+      "scope": "runtime",
+      "source": "https://onnxruntime.ai",
+      "version": "1.32.0"
+    },
+    {
+      "license": "OSI Approved :: MIT License",
       "name": "open_clip_torch",
       "notice_files": [
         {
@@ -1917,6 +1939,20 @@
       "scope": "transitive",
       "source": "https://pypi.org/project/pluggy/1.6.0/",
       "version": "1.6.0"
+    },
+    {
+      "license": "3-Clause BSD License",
+      "name": "protobuf",
+      "notice_files": [
+        {
+          "path": ".venv/Lib/site-packages/protobuf-7.36.2.dist-info/LICENSE",
+          "sha256": "6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d",
+          "size": 1732
+        }
+      ],
+      "scope": "transitive",
+      "source": "https://developers.google.com/protocol-buffers/",
+      "version": "7.36.2"
     },
     {
       "license": "MIT",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -54,10 +55,15 @@ def build_manifest(
     config: ScanConfig,
     *,
     project_root: Path | None = None,
+    discovery: DiscoveryResult | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> tuple[ManifestInfo, DiscoveryResult]:
     source_root = source_root.resolve(strict=True)
     project_root = (project_root or PROJECT_ROOT).resolve(strict=False)
-    discovery = discover_media(source_root, config, project_root=project_root)
+    if discovery is None:
+        discovery = discover_media(
+            source_root, config, project_root=project_root, progress=progress
+        )
     destination = manifest_path(task_id, config_hash, project_root=project_root)
     destination.parent.mkdir(parents=True, exist_ok=True)
     part = destination.with_suffix(destination.suffix + ".part")
@@ -75,6 +81,8 @@ def build_manifest(
     with part.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(_json_line(header) + "\n")
         for item in discovery.items:
+            if progress:
+                progress()
             stream.write(
                 _json_line(
                     {
@@ -117,6 +125,7 @@ def load_manifest(
     expected_config_hash: str,
     expected_sha256: str | None = None,
     project_root: Path | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> tuple[ManifestInfo, DiscoveryResult]:
     project_root = (project_root or PROJECT_ROOT).resolve(strict=False)
     path = path.resolve(strict=True)
@@ -142,6 +151,8 @@ def load_manifest(
 
         items: list[DiscoveredMedia] = []
         for line_number, line in enumerate(stream, start=2):
+            if progress:
+                progress()
             try:
                 record = json.loads(line)
             except json.JSONDecodeError as error:

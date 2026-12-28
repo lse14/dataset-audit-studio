@@ -45,7 +45,7 @@ export function startTaskEventRefreshLifecycle(
         refreshPolicy.onError()
         setConnected(false)
       },
-      onEvent: scheduleRefresh,
+      onEvent: refreshPolicy.onEvent,
       onOpen: () => {
         if (cancelled) return
         refreshPolicy.onOpen()

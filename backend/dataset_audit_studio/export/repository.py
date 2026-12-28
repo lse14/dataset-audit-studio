@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from sqlalchemy import select
@@ -18,8 +19,8 @@ class ExportRepository(DatasetWorkspaceRepository):
     def __init__(self, *, project_root: Path = PROJECT_ROOT) -> None:
         self.project_root = project_root.resolve(strict=False)
 
-    def load_input(self, session, task):
-        return self.load_curated(session, task)
+    def load_input(self, session, task, *, progress: Callable[[], None] | None = None):
+        return self.load_curated(session, task, progress=progress)
 
     @staticmethod
     def load_aesthetic_evidence(
@@ -29,17 +30,20 @@ class ExportRepository(DatasetWorkspaceRepository):
     ) -> tuple[AestheticEvidence, ...]:
         if not sample_ids:
             return ()
+        selected = set(sample_ids)
         rows = session.scalars(
             select(Evidence)
             .where(
                 Evidence.task_id == task.id,
-                Evidence.sample_id.in_(sample_ids),
                 Evidence.code == "aesthetic_score",
             )
+            .execution_options(yield_per=500)
             .order_by(Evidence.sample_id, Evidence.id)
-        ).all()
+        )
         evidence: list[AestheticEvidence] = []
         for row in rows:
+            if row.sample_id not in selected:
+                continue
             metadata = row.metadata_json if isinstance(row.metadata_json, dict) else {}
             value = row.value_json
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -63,20 +67,31 @@ class ExportRepository(DatasetWorkspaceRepository):
         retained_sample_ids: set[str],
         *,
         keep_annotation: bool,
+        progress: Callable[[], None] | None = None,
     ) -> tuple[Path, ...]:
         source_root = Path(task.source_root).resolve(strict=True)
-        samples = session.scalars(select(Sample).where(Sample.task_id == task.id)).all()
-        excluded = [sample for sample in samples if sample.id not in retained_sample_ids]
-        paths: list[Path] = []
-        for sample in excluded:
-            image = source_root.joinpath(*Path(sample.relative_path).parts).resolve(strict=True)
-            image.relative_to(source_root)
-            paths.append(image)
+        retained_stems: set[str] = set()
+        paths: dict[Path, None] = {}
+        for sample_id, relative in session.execute(
+            select(Sample.id, Sample.relative_path).where(Sample.task_id == task.id)
+            .order_by(Sample.relative_path)
+            .execution_options(yield_per=500)
+        ):
+            if progress:
+                progress()
+            image = source_root / relative
+            if sample_id in retained_sample_ids:
+                retained_stems.add(str(image.with_suffix("")).casefold())
+                continue
+            image.resolve(strict=True).relative_to(source_root)
+            paths[image] = None
         if not keep_annotation:
-            for sample in excluded:
-                image = source_root.joinpath(*Path(sample.relative_path).parts).resolve(strict=True)
-                image.relative_to(source_root)
+            for image in tuple(paths):
+                if progress:
+                    progress()
+                if str(image.with_suffix("")).casefold() in retained_stems:
+                    continue
                 for path in (image.with_suffix(".txt"), image.with_suffix(".json")):
                     if path.is_file():
-                        paths.append(path)
+                        paths[path] = None
         return tuple(paths)

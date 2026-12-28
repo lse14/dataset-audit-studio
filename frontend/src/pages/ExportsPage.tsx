@@ -13,6 +13,7 @@ import {
 } from '../profileWorkspace'
 import type { ExportRun, ExportRunPreview, ExportRunSettings, Task } from '../types'
 import { EmptyState, ErrorBlock, LoadingBlock, StatusPill } from '../ui'
+import { RewritePreviewPanel } from '../components/RewritePreviewPanel'
 
 const activeRunStatuses = new Set(['queued', 'planning', 'copying', 'verifying', 'publishing'])
 // Mirrors `ELIGIBILITY_REASONS` in backend/dataset_audit_studio/export_runs/eligibility.py minus
@@ -40,7 +41,19 @@ const exclusionReasonLabels: Record<string, string> = {
   folder_below_minimum: '文件夹数量不足',
 }
 
-export function ExportsPage({ task }: { task: Task | null }) {
+type ExportPageProps = {
+  task: Task | null
+  onChanged: () => Promise<void>
+  onRewriteConfirmed: (task: Task) => void
+}
+
+function warningLabel(code: string) {
+  return code === 'duplicate_multiple_manual_keeps'
+    ? '同一重复组有多张已人工保留的图片，将全部保留。'
+    : code
+}
+
+export function ExportsPage({ task, onChanged, onRewriteConfirmed }: ExportPageProps) {
   const [restoreBusy, setRestoreBusy] = useState(false)
   const [runs, setRuns] = useState<ExportRun[]>([])
   const [runsLoading, setRunsLoading] = useState(false)
@@ -71,8 +84,7 @@ export function ExportsPage({ task }: { task: Task | null }) {
   const isCopy = isCopyExportTask(task)
   const isFirstCopy = isCopy && task?.status === 'evidence_review'
   const isRepeatCopy = isCopy && task?.status === 'completed'
-  const canConfigure = (isFirstCopy || isRepeatCopy) && !firstRunCreated
-  const hasActiveRun = runs.some((run) => activeRunStatuses.has(run.status))
+  const canConfigure = (isFirstCopy && !firstRunCreated) || isRepeatCopy
   const domainError = validateExportRunDomainMinimum(domainEnabled, domainMinimum)
   const aestheticError = validateExportRunAestheticMinimum(aestheticEnabled, aestheticMinimum)
   const folderImagesError = positiveIntegerError(minimumFolderImages, '最小文件夹图片数')
@@ -89,23 +101,39 @@ export function ExportsPage({ task }: { task: Task | null }) {
       setRunsLoading(false)
       return
     }
-    let alive = true
-    setRunsLoading(true)
-    setRunsError(null)
-    listExportRuns(task.id, { offset: 0, limit: 50 })
-      .then((result) => { if (alive) setRuns(result.items) })
-      .catch((reason) => {
-        if (alive) setRunsError(reason instanceof Error ? reason.message : '无法读取导出历史')
-      })
-      .finally(() => { if (alive) setRunsLoading(false) })
-    return () => { alive = false }
+    const controller = new AbortController()
+    const taskId = task.id
+    let timer: number
+    let active = runs.some((run) => activeRunStatuses.has(run.status))
+    const refresh = async () => {
+      setRunsLoading(true)
+      try {
+        const result = await listExportRuns(taskId, { offset: 0, limit: 50 }, controller.signal)
+        if (controller.signal.aborted) return
+        setRuns(result.items)
+        setRunsError(null)
+        active = result.items.some((run) => activeRunStatuses.has(run.status))
+      } catch (reason) {
+        if (!controller.signal.aborted) {
+          setRunsError(reason instanceof Error ? reason.message : '无法读取导出历史')
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setRunsLoading(false)
+          if (active) timer = window.setTimeout(refresh, 2000)
+        }
+      }
+    }
+    timer = window.setTimeout(refresh, 0)
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
   }, [refreshKey, task?.id])
 
   useEffect(() => {
-    if (!task || !hasActiveRun) return
-    const timer = window.setInterval(() => setRefreshKey((current) => current + 1), 2000)
-    return () => window.clearInterval(timer)
-  }, [hasActiveRun, task?.id])
+    if (!isFirstCopy) setFirstRunCreated(false)
+  }, [isFirstCopy])
 
   const invalidatePreview = () => {
     previewRequest.current += 1
@@ -192,7 +220,10 @@ export function ExportsPage({ task }: { task: Task | null }) {
       setRuns((current) => [run, ...current.filter((item) => item.id !== run.id)])
       setPreview(null)
       setRefreshKey((current) => current + 1)
-      if (isFirstCopy) setFirstRunCreated(true)
+      if (isFirstCopy) {
+        setFirstRunCreated(true)
+        await onChanged()
+      }
     } catch (reason) {
       setFormError(reason instanceof Error ? reason.message : '无法创建导出')
     } finally {
@@ -246,7 +277,10 @@ export function ExportsPage({ task }: { task: Task | null }) {
 
       {firstRunCreated ? <section className="panel"><header className="panel-header"><div><h2>首次导出已创建</h2><span>任务已完成复核，导出在后台执行。</span></div></header></section> : null}
 
-      {!isCopy ? <section className="panel table-panel"><header className="panel-header"><div><h2>复写备份</h2><span>复写路径保留独立预览、确认与备份恢复流程。</span></div><button className="button secondary" disabled={restoreBusy} onClick={() => void restore()} type="button"><RotateCcw size={16} />恢复最近复写备份</button></header></section> : null}
+      {!isCopy && task.status === 'evidence_review' ? (
+        <RewritePreviewPanel task={task} onChanged={onChanged} onConfirmed={onRewriteConfirmed} />
+      ) : null}
+      {!isCopy ? <section className="panel table-panel"><header className="panel-header"><div><h2>复写备份</h2><span>复写路径保留独立预览、确认与备份恢复流程。</span></div><button className="button secondary" disabled={restoreBusy || !['completed', 'failed', 'terminated', 'paused'].includes(task.status)} onClick={() => void restore()} type="button"><RotateCcw size={16} />恢复最近复写备份</button></header></section> : null}
 
       <section className="panel repeat-export-history">
         <header className="panel-header"><div><h2>导出历史</h2><span>{runs.length.toLocaleString()} 条记录</span></div></header>
@@ -261,7 +295,7 @@ export function ExportsPage({ task }: { task: Task | null }) {
 
 function ExportPreview({ exportExcluded, imageFormat, preview }: { exportExcluded: boolean; imageFormat: ExportRunSettings['image_format']; preview: ExportRunPreview }) {
   const excluded = exclusionText(preview.exclusion_counts)
-  return <section className="export-preview" aria-live="polite"><header><strong>预览</strong><span>纳入 {preview.included_count.toLocaleString()}，{excluded}</span></header><div className="export-preview-settings"><span>图像 {imageFormatLabel(imageFormat)}</span>{exportExcluded ? <span>筛除图片 {count(preview.excluded_image_count).toLocaleString()} 张，原格式平铺到 _excluded{excludedAnnotationText(preview.settings)}</span> : null}<span>目标域 {preview.domain_minimum ?? '关闭'}</span><span>重复 {preview.exclude_exact_visual_duplicates ? '完全和视觉' : '关闭'}</span><span>画风 {styleOutlierLabel(preview.style_outlier_mode)}</span><span>美学 {preview.aesthetic_minimum ?? '关闭'}</span></div><div className="export-preview-folders">{preview.folders.map((folder, index) => { const item = record(folder); const name = text(item?.source_identifier) ?? `文件夹 ${index + 1}`; const imageCount = count(item?.image_count); const excludedFolder = item?.excluded === true; const warningCodes = Array.isArray(item?.warning_codes) ? item.warning_codes.filter((code): code is string => typeof code === 'string') : []; return <div className="export-preview-folder" key={`${name}:${index}`}><strong>{name}</strong><span>{excludedFolder ? '排除' : '纳入'} {imageCount.toLocaleString()} 张</span>{warningCodes.length > 0 ? <small>{warningCodes.join('，')}</small> : null}</div> })}</div>{preview.warnings.length > 0 ? <div className="export-preview-warnings">{preview.warnings.map((warning) => <span key={warning}>{warning}</span>)}</div> : null}</section>
+  return <section className="export-preview" aria-live="polite"><header><strong>预览</strong><span>纳入 {preview.included_count.toLocaleString()}，{excluded}</span></header><div className="export-preview-settings"><span>图像 {imageFormatLabel(imageFormat)}</span>{exportExcluded ? <span>筛除图片 {count(preview.excluded_image_count).toLocaleString()} 张，原格式平铺到 _excluded{excludedAnnotationText(preview.settings)}</span> : null}<span>目标域 {preview.domain_minimum ?? '关闭'}</span><span>重复 {preview.exclude_exact_visual_duplicates ? '完全和视觉' : '关闭'}</span><span>画风 {styleOutlierLabel(preview.style_outlier_mode)}</span><span>美学 {preview.aesthetic_minimum ?? '关闭'}</span></div><div className="export-preview-folders">{preview.folders.map((folder, index) => { const item = record(folder); const name = text(item?.source_identifier) ?? `文件夹 ${index + 1}`; const imageCount = count(item?.image_count); const excludedFolder = item?.excluded === true; const warningCodes = Array.isArray(item?.warning_codes) ? item.warning_codes.filter((code): code is string => typeof code === 'string') : []; return <div className="export-preview-folder" key={`${name}:${index}`}><strong>{name}</strong><span>{excludedFolder ? '排除' : '纳入'} {imageCount.toLocaleString()} 张</span>{warningCodes.length > 0 ? <small>{warningCodes.join('，')}</small> : null}</div> })}</div>{preview.warnings.length > 0 ? <div className="export-preview-warnings">{preview.warnings.map((warning) => <span key={warning}>{warningLabel(warning)}</span>)}</div> : null}</section>
 }
 
 function ExportRunHistory({ run }: { run: ExportRun }) {
@@ -271,7 +305,7 @@ function ExportRunHistory({ run }: { run: ExportRun }) {
   const excludeExactVisualDuplicates = run.settings.exclude_exact_visual_duplicates === true
   const styleOutlierMode = asStyleOutlierMode(run.settings.style_outlier_mode)
   const total = summary ? { included: count(summary.included_count), exclusions: record(summary.exclusion_counts), warnings: Array.isArray(summary.warnings) ? summary.warnings.filter((item): item is string => typeof item === 'string') : [] } : null
-  return <article className="repeat-export-run"><header><div><strong title={run.output_root}>{run.output_root}</strong><span>最低分辨率 {run.minimum_resolution}</span></div><StatusPill value={run.status} /></header><dl><div><dt>进度</dt><dd>{run.progress_current.toLocaleString()} / {run.progress_total?.toLocaleString() ?? '未知'} 个文件</dd></div><div><dt>大小</dt><dd>{formatBytes(run.bytes_current)} / {run.bytes_total === null ? '未知' : formatBytes(run.bytes_total)}</dd></div><div><dt>图像格式</dt><dd>{imageFormat}</dd></div>{run.settings.export_excluded === true ? <div><dt>筛除导出</dt><dd>已启用，原格式平铺到 _excluded{excludedAnnotationText(run.settings)}</dd></div> : null}<div><dt>清单</dt><dd title={run.manifest_sha256 ?? ''}>{run.manifest_sha256 ?? '尚未生成'}</dd></div>{run.aesthetic_minimum !== null ? <div><dt>美学最低分</dt><dd>{run.aesthetic_minimum}</dd></div> : null}</dl><div className="repeat-export-summary"><strong>筛除设置</strong><span>目标域 {domainMinimum ?? '关闭'}，重复 {excludeExactVisualDuplicates ? '完全和视觉' : '关闭'}，画风 {styleOutlierLabel(styleOutlierMode)}</span></div>{run.error_code || run.error_message ? <ErrorBlock message={[run.error_code, run.error_message].filter(Boolean).join('：')} /> : null}{total ? <div className="repeat-export-summary"><strong>汇总</strong><span>导出 {total.included.toLocaleString()}，{exclusionText(total.exclusions ?? {})}</span>{run.settings.export_excluded === true ? <span>筛除区 {count(summary?.excluded_image_count).toLocaleString()} 张</span> : null}{total.warnings.length > 0 ? <span>警告 {total.warnings.join('，')}</span> : null}</div> : null}</article>
+  return <article className="repeat-export-run"><header><div><strong title={run.output_root}>{run.output_root}</strong><span>最低分辨率 {run.minimum_resolution}</span></div><StatusPill value={run.status} /></header><dl><div><dt>进度</dt><dd>{run.progress_current.toLocaleString()} / {run.progress_total?.toLocaleString() ?? '未知'} 个文件</dd></div><div><dt>大小</dt><dd>{formatBytes(run.bytes_current)} / {run.bytes_total === null ? '未知' : formatBytes(run.bytes_total)}</dd></div><div><dt>图像格式</dt><dd>{imageFormat}</dd></div>{run.settings.export_excluded === true ? <div><dt>筛除导出</dt><dd>已启用，原格式平铺到 _excluded{excludedAnnotationText(run.settings)}</dd></div> : null}<div><dt>清单</dt><dd title={run.manifest_sha256 ?? ''}>{run.manifest_sha256 ?? '尚未生成'}</dd></div>{run.aesthetic_minimum !== null ? <div><dt>美学最低分</dt><dd>{run.aesthetic_minimum}</dd></div> : null}</dl><div className="repeat-export-summary"><strong>筛除设置</strong><span>目标域 {domainMinimum ?? '关闭'}，重复 {excludeExactVisualDuplicates ? '完全和视觉' : '关闭'}，画风 {styleOutlierLabel(styleOutlierMode)}</span></div>{run.error_code || run.error_message ? <ErrorBlock message={[run.error_code, run.error_message].filter(Boolean).join('：')} /> : null}{total ? <div className="repeat-export-summary"><strong>汇总</strong><span>导出 {total.included.toLocaleString()}，{exclusionText(total.exclusions ?? {})}</span>{run.settings.export_excluded === true ? <span>筛除区 {count(summary?.excluded_image_count).toLocaleString()} 张</span> : null}{total.warnings.length > 0 ? <span>警告 {total.warnings.map(warningLabel).join('，')}</span> : null}</div> : null}</article>
 }
 
 function excludedAnnotationText(settings: Record<string, unknown> | undefined): string {

@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeVar
 
@@ -20,6 +22,9 @@ _REPLACE_RETRY_ATTEMPTS = 11
 _REPLACE_RETRY_DELAY_SECONDS = 0.1
 _RETRYABLE_REPLACE_WINERRORS = frozenset((32, 33))
 _T = TypeVar("_T")
+_IO_WORKERS = 4
+_IO_BATCH_SIZE = 32
+_PARALLEL_FILES = 256
 
 
 def _is_retryable_windows_lock(error: BaseException) -> bool:
@@ -49,6 +54,15 @@ class ExportTreePublisher:
         encode_image: Callable[[Path, ImageExportFormat], bytes] | None = None,
     ) -> None:
         self._encode_image = encode_image or encode_export_image
+        self._progress: Callable[[], None] | None = None
+
+    @contextmanager
+    def report_progress(self, callback: Callable[[], None]) -> Iterator[None]:
+        previous, self._progress = self._progress, callback
+        try:
+            yield
+        finally:
+            self._progress = previous
 
     def validate_roots(self, source_root: Path, output_root: Path) -> None:
         if not output_root.name:
@@ -89,18 +103,53 @@ class ExportTreePublisher:
         else:
             staging_root.mkdir()
         for dataset in plan.datasets:
-            staging_root.joinpath(*Path(dataset.relative_root).parts).mkdir(
-                parents=True,
-                exist_ok=True,
-            )
+            directory = self._destination(staging_root, dataset.relative_root)
+            directory.mkdir(parents=True, exist_ok=True)
 
     def assert_staging_ready(self, output_root: Path, staging_root: Path) -> None:
-        if not staging_root.is_dir():
+        if not staging_root.is_dir() or is_reparse(staging_root):
             raise RuntimeError("Export staging directory is missing")
         if output_root.exists() and (
             not output_root.is_dir() or any(output_root.iterdir())
         ):
             raise FileExistsError(f"Export output became non-empty: {output_root}")
+
+    def write_files(
+        self,
+        staging_root: Path,
+        plan: ExportPlan,
+        start: int,
+        on_written: Callable[[int], None],
+    ) -> None:
+        # Image conversions may hold several decoded buffers. Parallelize
+        # only plain copies and keep the embedded manifest last.
+        files = plan.files
+        if len(files) - start < _PARALLEL_FILES or any(f.transcode_format for f in files):
+            for i in range(start, len(files)):
+                self.write_file(staging_root, files[i])
+                on_written(i + 1)
+            return
+
+        # Concurrent mkdir and resolve of the same missing Windows parent
+        # can produce inconsistent canonical paths. Prepare each parent once.
+        directories = dict.fromkeys(Path(f.destination_relative).parent for f in files[start:])
+        for directory in directories:
+            if self._progress:
+                self._progress()
+            if directory != Path("."):
+                self._destination(staging_root, str(directory)).mkdir(parents=True, exist_ok=True)
+        stop = len(files) - int(files[-1].content is not None)
+        with ThreadPoolExecutor(max_workers=_IO_WORKERS, thread_name_prefix="export-copy") as pool:
+            for i in range(start, stop, _IO_BATCH_SIZE):
+                batch = files[i : min(i + _IO_BATCH_SIZE, stop)]
+                # Only a contiguous prefix can become a durable checkpoint.
+                # Any in-flight writes finish before error handling or cleanup.
+                results = pool.map(lambda f: self.write_file(staging_root, f), batch)
+                for cursor, _ in enumerate(results, start=i + 1):
+                    on_written(cursor)
+        if stop < len(files):
+            self.write_file(staging_root, files[-1])
+            on_written(len(files))
 
     def write_file(self, staging_root: Path, file: PlannedFile) -> None:
         destination = self._destination(staging_root, file.destination_relative)
@@ -158,6 +207,8 @@ class ExportTreePublisher:
             raise RuntimeError("Export plan contains case-insensitive duplicate paths")
         actual_files = 0
         for path in root.rglob("*"):
+            if self._progress:
+                self._progress()
             if is_reparse(path):
                 raise RuntimeError(f"Export tree contains a reparse path: {path}")
             if path.is_file():
@@ -180,8 +231,15 @@ class ExportTreePublisher:
 
     def verify_tree(self, root: Path, plan: ExportPlan) -> None:
         self.verify_tree_layout(root, plan)
-        for file in plan.files:
-            self.verify_file(root, file)
+        if len(plan.files) < _PARALLEL_FILES:
+            for file in plan.files:
+                self.verify_file(root, file)
+            return
+        with ThreadPoolExecutor(max_workers=_IO_WORKERS, thread_name_prefix="export-check") as pool:
+            for i in range(0, len(plan.files), _IO_BATCH_SIZE):
+                batch = plan.files[i : i + _IO_BATCH_SIZE]
+                # Consume the iterator so verification errors reach the owner.
+                list(pool.map(lambda f: self.verify_file(root, f), batch))
 
     def publish_tree(self, staging_root: Path, output_root: Path) -> None:
         if output_root.exists():
@@ -221,13 +279,15 @@ class ExportTreePublisher:
         path.relative_to(root.resolve(strict=True))
         return path
 
-    @staticmethod
-    def _copy_source_file(source: Path, destination: Path) -> None:
+    def _copy_source_file(self, source: Path, destination: Path) -> None:
         def copy() -> None:
             # Keep the destination handle open while flushing it. Reopening it
             # immediately after copy2 is racy with Windows indexers and sync tools.
             with source.open("rb") as source_stream, destination.open("wb") as destination_stream:
-                shutil.copyfileobj(source_stream, destination_stream)
+                while block := source_stream.read(1024 * 1024):
+                    destination_stream.write(block)
+                    if self._progress:
+                        self._progress()
                 destination_stream.flush()
                 os.fsync(destination_stream.fileno())
             shutil.copystat(source, destination)
@@ -248,9 +308,13 @@ class ExportTreePublisher:
     def _publish_part(part: Path, destination: Path) -> None:
         _retry_windows_lock(lambda: os.replace(part, destination))
 
-    @staticmethod
-    def _verify_path(path: Path, file: PlannedFile) -> None:
+    def _verify_path(self, path: Path, file: PlannedFile) -> None:
+        if self._progress:
+            self._progress()
         if is_reparse(path) or not path.is_file():
             raise RuntimeError(f"Export file is missing or unsafe: {file.destination_relative}")
-        if path.stat().st_size != file.size_bytes or sha256_file(path) != file.sha256:
+        if (
+            path.stat().st_size != file.size_bytes
+            or sha256_file(path, progress=self._progress) != file.sha256
+        ):
             raise RuntimeError(f"Export file verification failed: {file.destination_relative}")
