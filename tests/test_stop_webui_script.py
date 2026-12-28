@@ -49,10 +49,12 @@ function Get-CimInstance {{
     return @($script:root, $script:child)
 }}
 
-function Invoke-RestMethod {{
+function Invoke-WebRequest {{
     [CmdletBinding()]
-    param([string]$Uri, [int]$TimeoutSec)
-    return [pscustomobject]@{{ runtime = [pscustomobject]@{{ project_root = '{project_root}' }} }}
+    param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing, [int]$MaximumRedirection)
+    $json = @{{ runtime = @{{ project_root = '{project_root}' }} }} | ConvertTo-Json
+    $stream = [System.IO.MemoryStream]::new([System.Text.Encoding]::UTF8.GetBytes($json))
+    return [pscustomobject]@{{ RawContentStream = $stream }}
 }}
 
 function Read-Host {{ return 'STOP' }}

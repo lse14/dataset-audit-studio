@@ -6,7 +6,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$projectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
+$ProgressPreference = "SilentlyContinue"
+. (Join-Path $PSScriptRoot "common.ps1")
+$projectRoot = $script:ProjectRoot
 $url = "http://127.0.0.1:$Port"
 
 function Get-WebUIListenerProcess {
@@ -94,22 +96,6 @@ function Get-LiveProcessIds {
     return , [int[]]$live
 }
 
-function Get-ReportedProjectRoot {
-    <#
-        Reads runtime.project_root defensively. Under Set-StrictMode -Version Latest a
-        plain $health.runtime.project_root throws when either level is absent, so the
-        "no project root reported" refusal below could never actually be reached.
-    #>
-    param([Parameter(Mandatory = $true)][AllowNull()][object]$Health)
-
-    if ($null -eq $Health) { return "" }
-    $runtime = $Health.PSObject.Properties['runtime']
-    if ($null -eq $runtime -or $null -eq $runtime.Value) { return "" }
-    $root = $runtime.Value.PSObject.Properties['project_root']
-    if ($null -eq $root) { return "" }
-    return [string]$root.Value
-}
-
 function Assert-ProjectWebUI {
     param(
         [Parameter(Mandatory = $true)]
@@ -122,13 +108,12 @@ function Assert-ProjectWebUI {
     }
 
     try {
-        $health = Invoke-RestMethod -Uri "$url/api/health" -TimeoutSec 4
+        $reportedRoot = Get-WebUIProjectRoot -Url $url
     }
     catch {
         throw "The listener on port $Port did not pass this project's health check. Refusing to stop it. $($_.Exception.Message)"
     }
 
-    $reportedRoot = Get-ReportedProjectRoot -Health $health
     if (-not $reportedRoot) {
         throw "The health response did not report a project root. Refusing to stop it."
     }

@@ -1,6 +1,6 @@
 # Dataset Audit Studio
 
-面向 LoRA 微调训练数据集的本地优先审计与安全导出 WebUI。它让数据集的自动分析、人工复核和导出决策保持可追溯，同时不修改源图片或其配套文件。
+面向 LoRA 微调训练数据集的本地优先审计与安全导出 WebUI。它记录分析结果、人工复核和导出决策。默认的复制导出保留源图片和配套标注。
 
 项目将运行时、模型、缓存和任务数据限制在项目目录中；服务默认只监听 `127.0.0.1`。
 
@@ -31,7 +31,9 @@ caption 由其他脚本处理，本项目不生成或校对 caption。它不复�
 3. 预览导出资格、文件夹映射和 warning。
 4. 向新的空目录执行 copy export；源图片和同 stem 的 `.txt`/`.json` 文件保持原始字节不变。
 
-自动分析不会删除、移动或原地改写源文件。输出目录拒绝覆盖已有内容，历史输出和既有 export-run snapshot 不会被复用。
+自动分析不会删除、移动或原地改写源文件。复制导出拒绝覆盖已有内容，每次导出均保存独立的输入快照。
+
+选择复写模式会移动筛除的文件。执行前请保留独立备份，逐项核对预览并确认。复写备份保存在源目录旁的 `.<源目录名>.dataset-audit-studio-backups` 目录中，恢复时不会覆盖已有文件。
 
 ## 后续计划
 
@@ -62,38 +64,35 @@ caption 由其他脚本处理，本项目不生成或校对 caption。它不复�
 
 ## 安装
 
-双击根目录 `setup.bat` 即可安装项目内锁定的运行时和依赖。安装过程不会下载模型权重。
+双击项目根目录的 `install.bat`。第一次安装需要联网下载锁定版本的运行时和依赖，模型权重按需另行下载。看到 `Setup completed` 后即可启动。旧入口 `setup.bat` 仍可使用。
 
-也可在 PowerShell 中运行：
+安装中断或缺少依赖时，先停止正在运行的服务，再重新运行 `install.bat`。它会检查本地运行时、校验下载文件的 SHA-256，并按锁文件安装依赖。常规安装无需管理员权限，也无需修改系统 PowerShell 策略。
 
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-.\scripts\setup.ps1
-```
+已有任务的用户升级前请先停止服务并备份 `data` 目录。首次启动会自动升级数据库，证据较多时建立索引需要额外时间和磁盘空间。
 
-仅在明确更新依赖锁时运行：
+在 PowerShell 中也可执行以下命令。维护者仅在主动更新依赖锁时使用 `.\install.bat -UpdateLocks`。
 
 ```powershell
-.\scripts\setup.ps1 -UpdateLocks
+.\install.bat
 ```
 
 ## 启动与停止
 
-双击 `start_webui.bat`，或在 PowerShell 中运行：
+双击 `start.bat` 打开 <http://127.0.0.1:7865>。旧入口 `start_webui.bat` 仍可使用。两个入口都会重新构建前端，并在后台启动 WebUI。同一目录、同一端口的现有服务会被复用。更新后端代码后需先停止旧服务再启动。
+
+若端口已被其他程序占用，可以换用新端口。加上 `-NoBrowser` 可跳过自动打开浏览器。
 
 ```powershell
-.\scripts\start.ps1
+.\start.bat -Port 7866 -NoBrowser
 ```
 
-`start_webui.bat` 会在打开或复用本地 WebUI 前重新构建前端；仅直接运行 `scripts\start.ps1` 时不会触发该构建步骤。
-
-默认地址为 <http://127.0.0.1:7865>。使用其他端口：
+关闭浏览器不会停止服务。停止前先暂停或终止正在运行的任务。默认端口可双击 `stop_webui.bat`，使用其他端口时需指定同一端口，确认提示后输入 `STOP`。
 
 ```powershell
-.\scripts\start.ps1 -Port 7866
+.\stop_webui.bat -Port 7866
 ```
 
-关闭浏览器不会停止任务。安全停止前先暂停或终止运行中的任务，再运行 `stop_webui.bat`。
+启动失败时查看 `.setup\logs\webui-<端口>.err.log`。需要前台诊断时，可在 PowerShell 中运行 `.\scripts\start.ps1 -Port 7866`，此方式使用已构建的前端。
 
 ## 验证
 

@@ -43,6 +43,12 @@ function Initialize-ProjectEnvironment {
         }
     }
 
+    # A surrounding activated venv or an npm prefix must not choose the
+    # interpreter, source tree or npm installation for this checkout.
+    $env:PYTHONHOME = $null
+    $env:VIRTUAL_ENV = $null
+    $env:UV_PYTHON = $null
+    $env:UV_PROJECT = $null
     $env:PYTHONNOUSERSITE = "1"
     $env:PIP_REQUIRE_VIRTUALENV = "1"
     $env:HF_HOME = $paths.HfHome
@@ -54,6 +60,7 @@ function Initialize-ProjectEnvironment {
     $env:UV_NO_CONFIG = "1"
     $env:PIP_CACHE_DIR = $paths.PipCache
     $env:PIP_CONFIG_FILE = $paths.PipConfig
+    $env:npm_config_prefix = $paths.Node
     $env:npm_config_cache = $paths.NpmCache
     $env:npm_config_userconfig = $paths.NpmUserConfig
     $env:PLAYWRIGHT_BROWSERS_PATH = $paths.PlaywrightBrowsers
@@ -67,6 +74,68 @@ function Initialize-ProjectEnvironment {
     $env:PATH = ($localBins + @($env:PATH)) -join [System.IO.Path]::PathSeparator
 
     return [pscustomobject]$paths
+}
+
+function Assert-LocalInstallPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $full = Assert-ProjectPath -Path $Path -Label "Installation path"
+    $current = $full
+    while ($current -ne $script:ProjectRoot) {
+        if ([System.IO.Directory]::Exists($current) -or [System.IO.File]::Exists($current)) {
+            if ([System.IO.File]::GetAttributes($current) -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Installation path contains a link: $current"
+            }
+        }
+        $current = [System.IO.Path]::GetDirectoryName($current)
+    }
+    return $full
+}
+
+function Repair-EditableProjectPath {
+    param([Parameter(Mandatory = $true)][string]$Venv)
+
+    # Python 3.11 reads .pth with the Windows locale even in UTF-8 mode.
+    # A path relative to site-packages is ASCII and remains local after a move.
+    $file = Join-Path $Venv "Lib\site-packages\_editable_impl_dataset_audit_studio.pth"
+    if (-not [System.IO.File]::Exists($file)) { return }
+    Assert-LocalInstallPath $file | Out-Null
+    $relative = "../../../backend"
+    $current = [System.IO.File]::ReadAllText($file).Trim()
+    if ($current -eq $relative) { return }
+    if ($current -notmatch '^[^\r\n]+[\\/]backend[\\/]?$') {
+        throw "Unexpected project import file: $file. Run install.bat after checking this file."
+    }
+    # The original can be a hard link to uv's wheel cache. Never edit it in place.
+    $temp = "$file.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [System.IO.File]::WriteAllText($temp, $relative + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
+        [System.IO.File]::Replace($temp, $file, [System.Management.Automation.Language.NullString]::Value)
+    }
+    finally {
+        if ([System.IO.File]::Exists($temp)) { [System.IO.File]::Delete($temp) }
+    }
+}
+
+function Get-WebUIArguments {
+    param([ValidateRange(1024, 65535)][int]$Port)
+    return @("-m", "uvicorn", "dataset_audit_studio.main:app", "--app-dir", "backend",
+             "--host", "127.0.0.1", "--port", "$Port")
+}
+
+function Get-WebUIProjectRoot {
+    param([Parameter(Mandatory = $true)][string]$Url)
+
+    # Windows PowerShell 5.1 decodes JSON without a charset as Latin-1.
+    # Read the bytes explicitly so non-ASCII checkouts still match on stop/reuse.
+    $response = Invoke-WebRequest -Uri "$Url/api/health" -UseBasicParsing -TimeoutSec 4 -MaximumRedirection 0
+    $health = [System.Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()) | ConvertFrom-Json
+    if ($null -eq $health) { return "" }
+    $runtime = $health.PSObject.Properties['runtime']
+    if ($null -eq $runtime -or $null -eq $runtime.Value) { return "" }
+    $root = $runtime.Value.PSObject.Properties['project_root']
+    if ($null -eq $root -or -not [System.IO.Path]::IsPathRooted([string]$root.Value)) { return "" }
+    return [System.IO.Path]::GetFullPath([string]$root.Value).TrimEnd('\')
 }
 
 function Invoke-Checked {

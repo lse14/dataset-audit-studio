@@ -12,10 +12,11 @@ $python = Join-Path $paths.Venv "Scripts\python.exe"
 $url = "http://127.0.0.1:$Port"
 
 if (-not (Test-Path -LiteralPath $python)) {
-    throw "Project environment is missing. Run .\scripts\setup.ps1 first."
+    throw "Project environment is missing. Run .\install.bat first."
 }
 
-Push-Location $paths.ProjectRoot
+Repair-EditableProjectPath $paths.Venv
+Push-Location -LiteralPath $paths.ProjectRoot
 try {
     Invoke-Checked $python -c "from dataset_audit_studio.runtime import assert_runtime_isolated; assert_runtime_isolated()"
     try {
@@ -31,7 +32,7 @@ try {
     Write-Host "Closing the browser does not stop the service."
     Write-Host "Closing this window stops the server and Worker, and releases port $Port."
     Write-Host ""
-    Invoke-Checked $python -m uvicorn dataset_audit_studio.main:app --app-dir backend --host 127.0.0.1 --port $Port
+    Invoke-Checked -FilePath $python -Arguments (Get-WebUIArguments -Port $Port)
 }
 finally {
     Pop-Location
